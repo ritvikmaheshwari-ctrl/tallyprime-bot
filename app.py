@@ -20,7 +20,7 @@ import socket
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Iterable
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, urlencode, urlparse
 
 import pandas as pd
 from PIL import Image, ImageEnhance, ImageFilter, ImageOps
@@ -50,6 +50,9 @@ ACTIVE_FILES: dict[str, dict] = {}
 LAST_RUN_DIR: Path | None = None
 BILL_FILES: dict[str, dict] = {}
 BILL_LAST_RUN_DIR: Path | None = None
+CASH_FILES: dict[str, dict] = {}
+CASH_LAST_RUN_DIR: Path | None = None
+CASH_RECEIPT_RUN_DIR: Path | None = None
 XML_EDITOR_STATE: dict[str, object] = {}
 BANK_LEDGER_NAME = DEFAULT_BANK_LEDGER
 EASYOCR_READER = None
@@ -3352,6 +3355,168 @@ def process_generated_bill_file(path: Path, entry_type: str = "purchase") -> tup
     return process_bill_file(path, entry_type)
 
 
+def extract_cash_spreadsheet(path: Path, undated_receipts_date: str = "") -> tuple[list[Entry], dict]:
+    source_path = path
+    if path.suffix.lower() == ".xls":
+        converted = convert_xls_to_xlsx(path)
+        if converted is not None:
+            source_path = converted
+
+    if source_path.suffix.lower() == ".csv":
+        sheets = [("CSV", pd.read_csv(source_path, header=None, dtype=object))]
+    else:
+        workbook = pd.ExcelFile(source_path)
+        sheets = [
+            (str(sheet_name), pd.read_excel(source_path, sheet_name=sheet_name, header=None, dtype=object))
+            for sheet_name in workbook.sheet_names
+        ]
+
+    def clean(value: object) -> str:
+        if value is None:
+            return ""
+        text = str(value).strip()
+        return "" if text.lower() in {"", "nan", "nat", "none"} else text
+
+    def header_key(value: object) -> str:
+        return re.sub(r"[^a-z0-9]+", " ", clean(value).lower()).strip()
+
+    aliases = {
+        "date": {"date", "voucher date", "transaction date", "cash date"},
+        "amount": {"cash amount", "amount", "transaction amount", "paid amount", "received amount", "value"},
+        "debit": {"debit", "debit amount", "dr", "withdrawal"},
+        "credit": {"credit", "credit amount", "cr", "deposit"},
+        "party": {"party name", "party", "party ledger", "ledger name", "account name", "name"},
+        "type": {"type", "voucher type", "transaction type", "cash type", "dr cr", "debit credit"},
+        "narration": {"narration", "description", "remarks", "particulars", "details"},
+    }
+
+    fallback_date = normalize_date(undated_receipts_date)
+    entries: list[Entry] = []
+    skipped_rows = 0
+    sheet_summaries: list[dict] = []
+    for sheet_name, probe in sheets:
+        sheet_key = header_key(sheet_name)
+        if re.search(r"\bbank\b", sheet_key):
+            sheet_summaries.append({"sheet": sheet_name, "status": "skipped_bank_sheet", "rows": 0})
+            continue
+        receipt_sheet = bool(re.search(r"\b(receipt|receipts|reciept|reciepts)\b", sheet_key))
+        payment_sheet = bool(re.search(r"\b(cash|payment|payments)\b", sheet_key))
+        header_index = -1
+        column_indices: dict[str, int] = {}
+        for row_index, row in probe.head(30).iterrows():
+            found: dict[str, int] = {}
+            for column_index, value in enumerate(row.tolist()):
+                key = header_key(value)
+                for field_name, field_aliases in aliases.items():
+                    if key in field_aliases and field_name not in found:
+                        found[field_name] = column_index
+            has_amount = any(field in found for field in ("amount", "debit", "credit"))
+            if "party" in found and has_amount and ("date" in found or receipt_sheet):
+                header_index = int(row_index)
+                column_indices = found
+                break
+
+        data_start = header_index + 1
+        if header_index < 0 and receipt_sheet:
+            nonempty_columns = [
+                column_index
+                for column_index in range(probe.shape[1])
+                if probe.iloc[:, column_index].notna().any()
+            ]
+            if len(nonempty_columns) >= 2:
+                party_index = max(
+                    nonempty_columns,
+                    key=lambda index: sum(bool(clean(value)) and money(value) == 0 for value in probe.iloc[:, index]),
+                )
+                amount_candidates = [index for index in nonempty_columns if index != party_index]
+                amount_index = max(
+                    amount_candidates,
+                    key=lambda index: sum(money(value) > 0 for value in probe.iloc[:, index]),
+                )
+                column_indices = {"party": party_index, "amount": amount_index}
+                data_start = 0
+        if "party" not in column_indices or not any(field in column_indices for field in ("amount", "debit", "credit")):
+            sheet_summaries.append({"sheet": sheet_name, "status": "unrecognized", "rows": 0})
+            continue
+
+        sheet_entry_count = 0
+        for _, row in probe.iloc[data_start:].iterrows():
+            cells = row.tolist()
+
+            def cell(field_name: str) -> object:
+                index = column_indices.get(field_name)
+                return cells[index] if index is not None and index < len(cells) else ""
+
+            date = normalize_date(cell("date")) or (fallback_date if receipt_sheet else "")
+            amount_value = money(cell("amount"))
+            debit_amount = money(cell("debit"))
+            credit_amount = money(cell("credit"))
+            amount = amount_value or debit_amount or credit_amount
+            party = clean(cell("party"))
+            if not date and not amount and not party:
+                continue
+            if not amount or not party:
+                skipped_rows += 1
+                continue
+
+            row_type = header_key(cell("type"))
+            if re.search(r"\b(receipt|received|credit|cr|deposit|inflow)\b", row_type):
+                voucher_type = "Receipt"
+            elif re.search(r"\b(payment|paid|debit|dr|withdrawal|outflow)\b", row_type):
+                voucher_type = "Payment"
+            elif debit_amount and not credit_amount:
+                voucher_type = "Receipt"
+            elif credit_amount and not debit_amount:
+                voucher_type = "Payment"
+            elif receipt_sheet:
+                voucher_type = "Receipt"
+            elif payment_sheet:
+                voucher_type = "Payment"
+            else:
+                voucher_type = "Payment"
+            debit_ledger = "Cash" if voucher_type == "Receipt" else party
+            credit_ledger = party if voucher_type == "Receipt" else "Cash"
+            narration = clean(cell("narration")) or f"Cash {voucher_type.lower()} - {party}"
+            needs_review = "No" if date else "Yes"
+            entries.append(Entry(
+                source_file=f"{path.name} / {sheet_name}",
+                source_kind="Cash",
+                voucher_type=voucher_type,
+                date=date,
+                party_ledger=party,
+                debit_ledger=debit_ledger,
+                credit_ledger=credit_ledger,
+                amount=amount,
+                narration=narration[:220],
+                confidence="High" if date else "Low",
+                needs_review=needs_review,
+            ))
+            sheet_entry_count += 1
+        sheet_summaries.append({
+            "sheet": sheet_name,
+            "status": "parsed",
+            "rows": sheet_entry_count,
+            "voucher_type": "Receipt" if receipt_sheet else "Payment" if payment_sheet else "Auto",
+        })
+
+    if not entries:
+        raise ValueError("No cash payment or receipt rows were found in the workbook.")
+    undated_rows = sum(not normalize_date(entry.date) for entry in entries)
+    return entries, {
+        "file": path.name,
+        "kind": "cash_workbook",
+        "rows": len(entries),
+        "source_rows": len(entries),
+        "source_total": round(sum(entry.amount for entry in entries), 2),
+        "skipped_incomplete_rows": skipped_rows,
+        "payments": sum(entry.voucher_type == "Payment" for entry in entries),
+        "receipts": sum(entry.voucher_type == "Receipt" for entry in entries),
+        "undated_rows": undated_rows,
+        "undated_receipts_date": fallback_date,
+        "sheets": sheet_summaries,
+    }
+
+
 def process_file(path: Path, bank_ledger_override: str = "") -> tuple[list[Entry], dict]:
     suffix = path.suffix.lower()
     if suffix in {".csv", ".xlsx", ".xls"}:
@@ -4444,6 +4609,31 @@ def rebuild_bill_outputs() -> Path | None:
     return BILL_LAST_RUN_DIR
 
 
+def active_cash_entries() -> list[Entry]:
+    entries: list[Entry] = []
+    for item in CASH_FILES.values():
+        entries.extend(item["entries"])
+    return entries
+
+
+def active_cash_raw_extracts() -> list[dict]:
+    extracts: list[dict] = []
+    for item in CASH_FILES.values():
+        extracts.extend(item["raw_extracts"])
+    return extracts
+
+
+def rebuild_cash_outputs() -> Path | None:
+    global CASH_LAST_RUN_DIR
+    all_entries = active_cash_entries()
+    export_entries = [entry for entry in all_entries if normalize_date(entry.date) and entry.amount > 0]
+    if not export_entries:
+        CASH_LAST_RUN_DIR = None
+        return None
+    CASH_LAST_RUN_DIR = write_outputs(export_entries, active_cash_raw_extracts())
+    return CASH_LAST_RUN_DIR
+
+
 def refresh_latest_export(run_dir: Path) -> None:
     LATEST_EXPORT_DIR.mkdir(exist_ok=True)
     keep_names = {
@@ -4880,13 +5070,13 @@ def render_page(message: str = "", run_dir: Path | None = None, entries: list[En
         rel = run_dir.name
         links = f"""
         <div class="downloads">
-          <a href="/latest_export/review_entries.csv">Review CSV</a>
-          <a href="/latest_export/required_masters.xml">Required Masters XML</a>
+          <a href="/runs/{rel}/review_entries.csv">Review CSV</a>
+          <a href="/runs/{rel}/required_masters.xml">Required Masters XML</a>
           <a href="/runs/{rel}/update_bank_opening.xml">Update Bank Opening</a>
           <a href="/runs/{rel}/tallyprime_import.json">Tally JSON</a>
-          <a href="/latest_export/tallyprime_import.xml">Tally XML</a>
+          <a href="/runs/{rel}/tallyprime_import.xml">Tally XML</a>
           <a href="/runs/{rel}/reconciliation_summary.csv">Reconciliation</a>
-          <a href="/latest_export/raw_extracts.json">Raw extracts</a>
+          <a href="/runs/{rel}/raw_extracts.json">Raw extracts</a>
         </div>"""
     file_rows = ""
     for file_id, item in ACTIVE_FILES.items():
@@ -4973,7 +5163,7 @@ def render_page(message: str = "", run_dir: Path | None = None, entries: list[En
         <h1>TallyPrime Entry Prep Bot</h1>
         <p>Upload bills and bank statements, review extracted entries, then import the checked file into TallyPrime.</p>
       </div>
-      <nav><a href="/bills">Bills</a><a class="active" href="/">Entries</a><a href="/xml-updater">XML updater</a><a href="/setup">Company setup</a></nav>
+      <nav><a href="/bills">Bills</a><a class="active" href="/">Entries</a><a href="/cash">Cash</a><a href="/xml-updater">XML updater</a><a href="/setup">Company setup</a></nav>
     </header>
     <section class="panel">
       {"<div class='message'>" + html.escape(message) + "</div>" if message else ""}
@@ -5328,16 +5518,16 @@ def render_bill_page(message: str = "", run_dir: Path | None = None) -> bytes:
     if run_dir:
         links = """
         <div class="downloads">
-          <a href="/latest_export/review_entries.csv">Review CSV</a>
-          <a href="/latest_export/1_import_masters.xml">1. Import Masters XML</a>
-          <a href="/latest_export/1A_update_party_gstin.xml">1A. Update Party GSTIN</a>
-          <a href="/latest_export/gstin_update_check.csv">GSTIN Update Check</a>
+          <a href="/runs/{rel}/review_entries.csv">Review CSV</a>
+          <a href="/runs/{rel}/1_import_masters.xml">1. Import Masters XML</a>
+          <a href="/runs/{rel}/1A_update_party_gstin.xml">1A. Update Party GSTIN</a>
+          <a href="/runs/{rel}/gstin_update_check.csv">GSTIN Update Check</a>
           <a href="/runs/{rel}/tallyprime_import.json">Tally JSON</a>
-          <a href="/latest_export/2_import_vouchers.xml">2. Import Vouchers XML</a>
-          <a href="/latest_export/import_match_summary.txt">Import match summary</a>
-          <a href="/latest_export/source_vs_xml_check.csv">Source vs XML check</a>
-          <a href="/latest_export/raw_extracts.json">Raw extracts</a>
-          <a href="/latest_export/import_steps.txt">Import steps</a>
+          <a href="/runs/{rel}/2_import_vouchers.xml">2. Import Vouchers XML</a>
+          <a href="/runs/{rel}/import_match_summary.txt">Import match summary</a>
+          <a href="/runs/{rel}/source_vs_xml_check.csv">Source vs XML check</a>
+          <a href="/runs/{rel}/raw_extracts.json">Raw extracts</a>
+          <a href="/runs/{rel}/import_steps.txt">Import steps</a>
         </div>""".replace("{rel}", run_dir.name)
     body = f"""<!doctype html>
 <html lang="en">
@@ -5405,7 +5595,7 @@ def render_bill_page(message: str = "", run_dir: Path | None = None) -> bytes:
         <h1>TallyPrime Bill Parser</h1>
         <p>Upload bills, edit voucher and ledger details, then import the generated XML into TallyPrime.</p>
       </div>
-      <nav><a class="active" href="/bills">Bills</a><a href="/">Entries</a><a href="/xml-updater">XML updater</a><a href="/setup">Company setup</a></nav>
+      <nav><a class="active" href="/bills">Bills</a><a href="/">Entries</a><a href="/cash">Cash</a><a href="/xml-updater">XML updater</a><a href="/setup">Company setup</a></nav>
     </header>
     <section class="panel">
       {"<div class='message'>" + html.escape(message) + "</div>" if message else ""}
@@ -5413,7 +5603,6 @@ def render_bill_page(message: str = "", run_dir: Path | None = None) -> bytes:
         <div class="subpanel">
           <h2>Computer-generated bills</h2>
           <form action="/bill_upload" method="post" enctype="multipart/form-data">
-            <input type="hidden" name="bill_source" value="generated">
             <input type="file" name="files" multiple accept=".txt,.pdf,.jpg,.jpeg,.png,.bmp,.tif,.tiff,.webp,.csv,.xlsx,.xls">
             <div class="filters">
               <label>Default entry type
@@ -5432,34 +5621,9 @@ def render_bill_page(message: str = "", run_dir: Path | None = None) -> bytes:
             </div>
             <button type="submit">Parse bill files</button>
           </form>
-          <p class="note">Use this for PDF, photo, PNG/JPG, text, CSV, XLSX, or XLS files. Spreadsheet files are detected automatically.</p>
+          <p class="note">Accepts PDF, photos, PNG/JPG, text, CSV, XLSX, and XLS. Excel and CSV files use the same full bill-processing pipeline.</p>
           <p class="note">Choose the date format before processing if the bill uses DD-MM-YYYY, MM-DD-YYYY, YYYY-MM-DD, DD-YYYY-MM, MM-YYYY-DD, or YYYY-DD-MM consistently.</p>
           <p class="note">In Tally, import 1. Import Masters XML as Masters, then import 2. Import Vouchers XML as Transactions/Vouchers.</p>
-        </div>
-        <div class="subpanel">
-          <h2>Manual bills Excel</h2>
-          <form action="/bill_upload" method="post" enctype="multipart/form-data">
-            <input type="hidden" name="bill_source" value="excel">
-            <input type="file" name="files" multiple accept=".csv,.xlsx,.xls">
-            <div class="filters">
-              <label>Default entry type
-                <select name="entry_type">
-                  <option value="purchase">Purchase bill</option>
-                  <option value="purchase_return">Purchase return (Debit Note)</option>
-                  <option value="sale">Sale bill</option>
-                  <option value="sales_return">Sales return (Credit Note)</option>
-                  <option value="expense">Expense</option>
-                  <option value="asset">Asset purchase</option>
-                </select>
-              </label>
-              <label>Date format
-                <select name="date_format">{date_options}</select>
-              </label>
-            </div>
-            <button type="submit">Import Excel bills</button>
-          </form>
-          <p class="note">Use this for handwritten/manual bills. Columns can include Date, Party Ledger, Entry Type, Debit Ledger, Credit Ledger, Amount, CGST, SGST, IGST, Total Amount, and Narration.</p>
-          <p class="note"><a href="/bill_excel_template.csv">Download Excel template CSV</a></p>
         </div>
       </div>
       {links}
@@ -5704,6 +5868,169 @@ def render_bill_page(message: str = "", run_dir: Path | None = None) -> bytes:
     return body.encode("utf-8")
 
 
+def render_cash_page(
+    message: str = "",
+    run_dir: Path | None = None,
+    is_error: bool = False,
+    query: str = "",
+    page: int = 1,
+) -> bytes:
+    if run_dir is None:
+        run_dir = CASH_LAST_RUN_DIR
+    cash_entries = active_cash_entries()
+    payment_count = sum(entry.voucher_type == "Payment" for entry in cash_entries)
+    receipt_count = sum(entry.voucher_type == "Receipt" for entry in cash_entries)
+    missing_date_count = sum(not normalize_date(entry.date) for entry in cash_entries)
+    ready_count = len(cash_entries) - missing_date_count
+    dated_values = sorted(normalize_date(entry.date) for entry in cash_entries if normalize_date(entry.date))
+    period_html = ""
+    if dated_values:
+        period_html = (
+            '<div class="period-note"><strong>Tally period required:</strong> '
+            f'Press F2 in Tally and set From {human_date(dated_values[0])} '
+            f'To {human_date(dated_values[-1])} to see every imported cash voucher.</div>'
+        )
+    query_text = query.strip()
+    query_key = query_text.lower()
+    row_records: list[tuple[str, int, Entry, str]] = []
+    for file_id, item in CASH_FILES.items():
+        for index, entry in enumerate(item["entries"]):
+            search_text = " ".join([
+                entry.source_file, entry.voucher_type, entry.date, entry.party_ledger,
+                f"{entry.amount:.2f}", entry.narration,
+            ]).lower()
+            if query_key and query_key not in search_text:
+                continue
+            row_records.append((file_id, index, entry, search_text))
+    page_size = 100
+    total_pages = max(1, (len(row_records) + page_size - 1) // page_size)
+    current_page = min(max(int(page or 1), 1), total_pages)
+    page_start = (current_page - 1) * page_size
+    page_records = row_records[page_start:page_start + page_size]
+    rows_html = ""
+    for file_id, index, entry, search_text in page_records:
+        prefix = f"cash:{file_id}:{index}"
+        payment_selected = " selected" if entry.voucher_type == "Payment" else ""
+        receipt_selected = " selected" if entry.voucher_type == "Receipt" else ""
+        source_label = entry.source_file.rsplit(" / ", 1)[-1]
+        status = "Ready" if normalize_date(entry.date) else "Date required"
+        status_class = "ready" if status == "Ready" else "missing"
+        rows_html += f"""
+        <tr class="cash-row" data-search="{html.escape(search_text)}">
+          <td title="{html.escape(entry.source_file)}">{html.escape(source_label)}</td>
+          <td><select name="{prefix}:voucher_type"><option value="Payment"{payment_selected}>Payment</option><option value="Receipt"{receipt_selected}>Receipt</option></select></td>
+          <td><input name="{prefix}:date" value="{html.escape(display_date(entry.date))}" placeholder="{date_format_placeholder(current_date_parse_mode())}"></td>
+          <td><input name="{prefix}:party_ledger" value="{html.escape(entry.party_ledger)}"></td>
+          <td><input class="num" name="{prefix}:amount" value="{entry.amount:.2f}"></td>
+          <td><input name="{prefix}:narration" value="{html.escape(entry.narration)}"></td>
+          <td><span class="status {status_class}">{status}</span></td>
+        </tr>"""
+    pagination_parts: list[str] = []
+    if current_page > 1:
+        pagination_parts.append(f'<a href="/cash?{urlencode({"q": query_text, "page": current_page - 1})}">Previous</a>')
+    pagination_parts.append(f'<span>Page {current_page} of {total_pages} · {len(row_records)} matching entries</span>')
+    if current_page < total_pages:
+        pagination_parts.append(f'<a href="/cash?{urlencode({"q": query_text, "page": current_page + 1})}">Next</a>')
+    pagination_html = '<div class="pagination">' + ''.join(pagination_parts) + '</div>'
+    file_rows = ""
+    for file_id, item in CASH_FILES.items():
+        file_rows += f"""
+        <tr><td>{html.escape(item['filename'])}</td><td>{len(item['entries'])}</td><td>
+          <form action="/cash_delete" method="post" class="inline"><input type="hidden" name="file_id" value="{html.escape(file_id)}"><button class="danger" type="submit">Delete</button></form>
+        </td></tr>"""
+    links = ""
+    if run_dir:
+        rel = html.escape(run_dir.name)
+        links = f"""
+        <div class="downloads">
+          <a href="/runs/{rel}/review_entries.csv">Review CSV</a>
+          <a href="/runs/{rel}/1_import_masters.xml">1. Import Masters XML</a>
+          <a href="/runs/{rel}/2_import_vouchers.xml">2. Import Cash Vouchers XML</a>
+          <a href="/runs/{rel}/import_steps.txt">Import steps</a>
+          <a href="/runs/{rel}/raw_extracts.json">Raw extracts</a>
+        </div>"""
+    receipt_only_html = ""
+    if CASH_RECEIPT_RUN_DIR:
+        receipt_rel = html.escape(CASH_RECEIPT_RUN_DIR.name)
+        receipt_only_html = f"""
+        <div class="receipt-only">
+          <div><strong>Already imported the payments?</strong><p>Use these files to add only the newly dated receipts without importing the payments again.</p></div>
+          <a href="/runs/{receipt_rel}/1_import_masters.xml">Receipt Masters</a>
+          <a href="/runs/{receipt_rel}/2_import_vouchers.xml">Receipt-only XML</a>
+        </div>"""
+    clear_button = '<form action="/cash_clear" method="post" class="inline"><button class="danger" type="submit">Clear cash batch</button></form>' if CASH_FILES else ""
+    update_button = '<button type="submit">Save changes and update XML</button>' if CASH_FILES else ""
+    missing_date_form = ""
+    if missing_date_count:
+        missing_date_form = f"""
+        <form action="/cash_apply_date" method="post" class="date-fix">
+          <div><strong>{missing_date_count} receipts need a date</strong><p>Choose one date to apply to every undated receipt.</p></div>
+          <input type="date" name="undated_receipts_date" required aria-label="Date for undated receipts">
+          <button type="submit">Apply date</button>
+        </form>"""
+    summary_html = ""
+    if cash_entries:
+        summary_html = f"""
+        <div class="summary">
+          <div><span>Total extracted</span><strong>{len(cash_entries)}</strong></div>
+          <div><span>Payments</span><strong>{payment_count}</strong></div>
+          <div><span>Receipts</span><strong>{receipt_count}</strong></div>
+          <div><span>Ready in XML</span><strong>{ready_count}</strong></div>
+        </div>"""
+    message_class = "message error" if is_error else "message"
+    message_html = f'<div class="{message_class}">{html.escape(message)}</div>' if message else ""
+    body = f"""<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>TallyPrime Cash Bot</title>
+<style>
+:root {{ color-scheme: light; font-family: "Segoe UI", Arial, sans-serif; }}
+* {{ box-sizing: border-box; }} body {{ margin:0; background:#f4f6f8; color:#1f2937; }}
+main {{ max-width:1440px; margin:0 auto; padding:32px 24px 40px; }} header {{ display:flex; justify-content:space-between; gap:18px; align-items:flex-start; margin-bottom:24px; }}
+nav {{ display:flex; gap:10px; flex-wrap:wrap; }} nav a {{ color:#174ea6; text-decoration:none; font-weight:700; padding:10px 14px; border-radius:999px; background:#e8f0fe; }} nav a.active {{ background:#174ea6; color:#fff; }}
+h1 {{ margin:0 0 6px; font-size:32px; }} h2 {{ margin:0 0 14px; font-size:18px; }} p {{ margin:0; color:#5f6368; line-height:1.5; }}
+.panel {{ background:#fff; border:1px solid #d9e0e7; border-radius:12px; padding:20px; margin-bottom:20px; box-shadow:0 10px 28px rgba(15,23,42,.06); }}
+.message {{ color:#0b6b35; font-weight:700; margin-bottom:14px; padding:12px 14px; background:#e6f4ea; border:1px solid #b7dfc3; border-radius:10px; }} .message.error {{ color:#a50e0e; background:#fce8e6; border-color:#f2b8b5; }}
+form {{ display:grid; gap:14px; }} .upload-form {{ display:flex; gap:12px; align-items:end; flex-wrap:wrap; }} .upload-form label {{ flex:1 1 420px; }}
+label {{ display:grid; gap:7px; font-weight:700; color:#243447; }} input,select {{ width:100%; border:1px solid #c9d2de; border-radius:8px; padding:10px 11px; font:inherit; background:#fff; }} input[type=file] {{ padding:14px; border-style:dashed; background:#fafcff; }}
+button {{ width:fit-content; border:0; border-radius:8px; background:#1967d2; color:#fff; padding:11px 18px; font-weight:700; cursor:pointer; }} .danger {{ background:#c5221f; padding:9px 13px; }} .inline {{ display:inline; }}
+.toolbar {{ display:flex; gap:12px; align-items:end; justify-content:space-between; flex-wrap:wrap; margin-bottom:12px; }} .toolbar input {{ min-width:320px; }}
+.table-wrap {{ overflow:auto; border:1px solid #e3e7ed; border-radius:10px; max-height:65vh; }} table {{ border-collapse:collapse; width:100%; }} .review-table {{ min-width:920px; }} th,td {{ border-bottom:1px solid #e5e7eb; padding:10px; text-align:left; vertical-align:top; }} th {{ position:sticky; top:0; background:#f7f9fc; z-index:1; }} td input,td select {{ min-width:120px; }} td .num {{ text-align:right; min-width:110px; }}
+.downloads {{ display:flex; flex-wrap:wrap; gap:10px; margin-top:14px; }} .downloads a {{ color:#174ea6; background:#eef3fe; text-decoration:none; padding:10px 12px; border-radius:999px; font-weight:600; }}
+.summary {{ display:grid; grid-template-columns:repeat(4,minmax(120px,1fr)); gap:10px; margin-top:18px; }} .summary div {{ border:1px solid #e3e7ed; border-radius:8px; padding:12px; background:#f8fafc; }} .summary span {{ display:block; color:#5f6368; font-size:12px; text-transform:uppercase; }} .summary strong {{ display:block; margin-top:4px; font-size:22px; }}
+.date-fix {{ display:flex; align-items:center; gap:14px; margin-top:14px; padding:14px; border:1px solid #f6c26b; border-radius:8px; background:#fff8e8; }} .date-fix div {{ flex:1; }} .date-fix input {{ width:180px; }} .status {{ display:inline-block; padding:6px 8px; border-radius:6px; font-size:12px; font-weight:700; white-space:nowrap; }} .status.ready {{ color:#0b6b35; background:#e6f4ea; }} .status.missing {{ color:#9a4d00; background:#fff3cd; }}
+.period-note {{ margin-top:14px; padding:12px 14px; border-left:4px solid #1967d2; background:#eef3fe; color:#243447; }}
+.receipt-only {{ display:flex; align-items:center; gap:10px; flex-wrap:wrap; margin-top:14px; padding:14px; border:1px solid #b7dfc3; border-radius:8px; background:#e6f4ea; }} .receipt-only div {{ flex:1 1 320px; }} .receipt-only a {{ color:#174ea6; background:#fff; text-decoration:none; padding:10px 12px; border-radius:8px; font-weight:700; }}
+.search-form {{ display:flex; gap:10px; align-items:end; flex-wrap:wrap; margin-bottom:14px; }} .search-form label {{ flex:1 1 320px; }} .search-form a,.pagination a {{ color:#174ea6; background:#eef3fe; text-decoration:none; padding:10px 13px; border-radius:8px; font-weight:700; }}
+.pagination {{ display:flex; justify-content:center; align-items:center; gap:14px; flex-wrap:wrap; padding-top:14px; color:#5f6368; }}
+.note {{ margin-top:10px; font-size:14px; }} @media(max-width:800px) {{ main {{ padding:20px 12px; }} header {{ flex-direction:column; }} .toolbar input {{ min-width:0; }} .summary {{ grid-template-columns:repeat(2,1fr); }} .date-fix,.upload-form {{ align-items:stretch; flex-direction:column; }} .date-fix input {{ width:100%; }} }}
+</style></head><body><main>
+<header><div><h1>TallyPrime Cash Bot</h1><p>Upload cash entries, review them, and generate TallyPrime XML.</p></div>
+<nav><a href="/bills">Bills</a><a href="/">Entries</a><a class="active" href="/cash">Cash</a><a href="/xml-updater">XML updater</a><a href="/setup">Company setup</a></nav></header>
+<section class="panel">{message_html}
+  <form action="/cash_upload" method="post" enctype="multipart/form-data" class="upload-form">
+    <label>Cash Excel<input type="file" name="files" multiple required accept=".csv,.xlsx,.xls"></label>
+    <button type="submit">Upload and extract</button>
+  </form>
+  <p class="note">Payments and receipts are detected automatically from every relevant sheet. <a href="/cash_template.csv">Download template CSV</a></p>
+  {summary_html}{period_html}{missing_date_form}{receipt_only_html}{links}
+</section>
+<section class="panel"><div class="toolbar"><h2>Uploaded cash files</h2>{clear_button}</div><div class="table-wrap"><table><thead><tr><th>File</th><th>Entries</th><th>Action</th></tr></thead><tbody>{file_rows or '<tr><td colspan="3">No cash files uploaded yet.</td></tr>'}</tbody></table></div></section>
+<section class="panel">
+  <form action="/cash" method="get" class="search-form">
+    <label>Search entries<input name="q" value="{html.escape(query_text)}" placeholder="Search by party, date, amount, narration"></label>
+    <button type="submit">Search</button>
+    {'<a href="/cash">Clear</a>' if query_text else ''}
+  </form>
+  <form action="/cash_update" method="post">
+    <div class="toolbar"><h2>Review cash entries</h2>{update_button}</div>
+    <div class="table-wrap"><table class="review-table"><thead><tr><th>Sheet</th><th>Type</th><th>Date</th><th>Party name</th><th>Amount</th><th>Narration</th><th>Status</th></tr></thead><tbody>{rows_html or '<tr><td colspan="7">No matching cash entries.</td></tr>'}</tbody></table></div>
+  </form>
+  {pagination_html}
+</section>
+</main></body></html>"""
+    return body.encode("utf-8")
+
+
 def render_setup_page(message: str = "", run_dir: Path | None = None) -> bytes:
     links = ""
     if run_dir:
@@ -5751,7 +6078,7 @@ def render_setup_page(message: str = "", run_dir: Path | None = None) -> bytes:
         <h1>TallyPrime Company Setup</h1>
         <p>Create the basic ledger masters file, then import it into the company opened in TallyPrime.</p>
       </div>
-      <nav><a href="/bills">Bills</a><a href="/">Entries</a><a href="/xml-updater">XML updater</a><a class="active" href="/setup">Company setup</a></nav>
+      <nav><a href="/bills">Bills</a><a href="/">Entries</a><a href="/cash">Cash</a><a href="/xml-updater">XML updater</a><a class="active" href="/setup">Company setup</a></nav>
     </header>
     <section class="panel">
       {"<div class='message'>" + html.escape(message) + "</div>" if message else ""}
@@ -6200,7 +6527,7 @@ button, .download {{ border:0; border-radius:8px; background:#1967d2; color:whit
 @media (max-width:800px) {{ main {{ padding:20px 12px; }} header {{ display:block; }} nav {{ margin-top:14px; }} input[type=file] {{ min-width:280px; max-width:100%; }} }}
 </style></head><body><main>
 <header><div><h1>XML Updater</h1><p>Open an existing voucher XML, make further corrections, and download a new version without processing the source bills again.</p></div>
-<nav><a href="/bills">Bills</a><a href="/">Entries</a><a class="active" href="/xml-updater">XML updater</a><a href="/setup">Company setup</a></nav></header>
+<nav><a href="/bills">Bills</a><a href="/">Entries</a><a href="/cash">Cash</a><a class="active" href="/xml-updater">XML updater</a><a href="/setup">Company setup</a></nav></header>
 {message_html}
 <section class="panel"><form class="upload-form" action="/xml_upload" method="post" enctype="multipart/form-data"><label>Existing Tally XML<input type="file" name="files" accept=".xml" required></label><button type="submit">Open XML</button></form><p style="margin-top:12px">Use <strong>2. Import Vouchers XML</strong> or a combined Tally XML. Masters and all unedited Tally fields are preserved.</p></section>
 {editor_html}
@@ -6335,6 +6662,18 @@ class Handler(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(render_xml_editor_page())
             return
+        if parsed.path == "/cash":
+            params = parse_qs(parsed.query)
+            query = params.get("q", [""])[0]
+            try:
+                page = int(params.get("page", ["1"])[0])
+            except (TypeError, ValueError):
+                page = 1
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.end_headers()
+            self.wfile.write(render_cash_page(query=query, page=page))
+            return
         if parsed.path == "/bills":
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
@@ -6354,13 +6693,25 @@ class Handler(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(template.encode("utf-8"))
             return
+        if parsed.path == "/cash_template.csv":
+            template = (
+                "Date,Cash Amount,Party Name,Type,Narration\n"
+                "03-06-2026,2500,ABC Traders,Payment,Cash paid to ABC Traders\n"
+                "04-06-2026,1800,XYZ Customer,Receipt,Cash received from XYZ Customer\n"
+            )
+            self.send_response(200)
+            self.send_header("Content-Type", "text/csv; charset=utf-8")
+            self.send_header("Content-Disposition", 'attachment; filename="cash_entries_template.csv"')
+            self.end_headers()
+            self.wfile.write(template.encode("utf-8"))
+            return
         self.send_response(200)
         self.send_header("Content-Type", "text/html; charset=utf-8")
         self.end_headers()
         self.wfile.write(render_page())
 
     def do_POST(self) -> None:
-        global BILL_LAST_RUN_DIR, LAST_RUN_DIR
+        global BILL_LAST_RUN_DIR, CASH_LAST_RUN_DIR, CASH_RECEIPT_RUN_DIR, LAST_RUN_DIR
         if self.path == "/xml_upload":
             length = int(self.headers.get("Content-Length", "0"))
             files, _ = parse_multipart(self.rfile.read(length), self.headers.get("Content-Type", ""))
@@ -6423,6 +6774,129 @@ class Handler(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(render_page("Cleared current batch. Upload a fresh file now."))
             return
+        if self.path == "/cash_delete":
+            length = int(self.headers.get("Content-Length", "0"))
+            form = parse_qs(self.rfile.read(length).decode("utf-8", errors="ignore"))
+            file_id = form.get("file_id", [""])[0]
+            deleted = CASH_FILES.pop(file_id, None)
+            CASH_RECEIPT_RUN_DIR = None
+            run_dir = rebuild_cash_outputs()
+            message = "Deleted cash file from current batch." if deleted else "Cash file was already removed."
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.end_headers()
+            self.wfile.write(render_cash_page(message, run_dir))
+            return
+        if self.path == "/cash_clear":
+            CASH_FILES.clear()
+            CASH_RECEIPT_RUN_DIR = None
+            rebuild_cash_outputs()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.end_headers()
+            self.wfile.write(render_cash_page("Cleared cash batch. Upload a fresh Excel file now."))
+            return
+        if self.path == "/cash_apply_date":
+            length = int(self.headers.get("Content-Length", "0"))
+            form = parse_qs(self.rfile.read(length).decode("utf-8", errors="ignore"), keep_blank_values=True)
+            submitted_date = form.get("undated_receipts_date", [""])[0]
+            applied_date = normalize_date(submitted_date)
+            if not applied_date:
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.end_headers()
+                self.wfile.write(render_cash_page("Choose a valid date for the undated receipts.", is_error=True))
+                return
+            updated_entries: list[Entry] = []
+            for item in CASH_FILES.values():
+                for entry in item["entries"]:
+                    if not normalize_date(entry.date):
+                        entry.date = applied_date
+                        entry.needs_review = "No"
+                        entry.confidence = "High"
+                        updated_entries.append(entry)
+            run_dir = rebuild_cash_outputs()
+            if updated_entries:
+                CASH_RECEIPT_RUN_DIR = write_outputs(updated_entries, [{
+                    "kind": "newly_dated_cash_receipts",
+                    "rows": len(updated_entries),
+                    "source_rows": len(updated_entries),
+                    "source_total": round(sum(entry.amount for entry in updated_entries), 2),
+                }])
+            total_count = len(active_cash_entries())
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.end_headers()
+            self.wfile.write(render_cash_page(
+                f"Applied the date to {len(updated_entries)} receipts. XML now contains all {total_count} cash entries.",
+                run_dir,
+            ))
+            return
+        if self.path == "/cash_update":
+            length = int(self.headers.get("Content-Length", "0"))
+            form = parse_qs(self.rfile.read(length).decode("utf-8", errors="ignore"), keep_blank_values=True)
+            updated_count = 0
+            for file_id, item in CASH_FILES.items():
+                for index, entry in enumerate(item["entries"]):
+                    prefix = f"cash:{file_id}:{index}:"
+                    updated = update_statement_entry_from_form(entry, form, prefix)
+                    if updated.voucher_type == "Receipt":
+                        updated.debit_ledger = "Cash"
+                        updated.credit_ledger = updated.party_ledger
+                    else:
+                        updated.voucher_type = "Payment"
+                        updated.debit_ledger = updated.party_ledger
+                        updated.credit_ledger = "Cash"
+                    item["entries"][index] = updated
+                    updated_count += 1
+            run_dir = rebuild_cash_outputs()
+            pending_dates = sum(not normalize_date(entry.date) for entry in active_cash_entries())
+            exported_count = len(active_cash_entries()) - pending_dates
+            pending_note = f" {pending_dates} entries still need a date and are not yet in XML." if pending_dates else ""
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.end_headers()
+            self.wfile.write(render_cash_page(
+                f"Updated {updated_count} cash entries. XML now contains {exported_count} entries.{pending_note}",
+                run_dir,
+            ))
+            return
+        if self.path == "/cash_upload":
+            length = int(self.headers.get("Content-Length", "0"))
+            files, fields = parse_multipart(self.rfile.read(length), self.headers.get("Content-Type", ""))
+            set_date_parse_mode("auto")
+            CASH_RECEIPT_RUN_DIR = None
+            errors: list[str] = []
+            for filename, data in files:
+                save_path = UPLOADS_DIR / f"{datetime.now().strftime('%Y%m%d_%H%M%S')}_{filename}"
+                save_path.write_bytes(data)
+                try:
+                    entries, raw = extract_cash_spreadsheet(save_path)
+                    file_id = uuid.uuid4().hex
+                    CASH_FILES[file_id] = {"filename": filename, "entries": entries, "raw_extracts": [raw]}
+                except Exception as exc:
+                    errors.append(f"{filename}: {exc}")
+            run_dir = rebuild_cash_outputs()
+            cash_entries = active_cash_entries()
+            total_entries = len(cash_entries)
+            payment_count = sum(entry.voucher_type == "Payment" for entry in cash_entries)
+            receipt_count = sum(entry.voucher_type == "Receipt" for entry in cash_entries)
+            pending_dates = sum(not normalize_date(entry.date) for entry in cash_entries)
+            exported_count = total_entries - pending_dates
+            if errors:
+                message = " | ".join(errors)
+            else:
+                message = (
+                    f"Extracted {total_entries} entries: {payment_count} payments and {receipt_count} receipts. "
+                    f"XML contains {exported_count} dated entries."
+                )
+                if pending_dates:
+                    message += f" {pending_dates} receipts need a date before they can be added to XML."
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.end_headers()
+            self.wfile.write(render_cash_page(message, run_dir, is_error=bool(errors)))
+            return
         if self.path == "/bill_delete":
             length = int(self.headers.get("Content-Length", "0"))
             form = parse_qs(self.rfile.read(length).decode("utf-8", errors="ignore"))
@@ -6476,15 +6950,11 @@ class Handler(BaseHTTPRequestHandler):
             note_type = fields.get("note_type", "regular").strip().lower() or "regular"
             if note_type in {"debit_note", "credit_note"}:
                 entry_type = f"{entry_type}|{note_type}"
-            bill_source = fields.get("bill_source", "generated").strip() or "generated"
             for filename, data in files:
                 save_path = UPLOADS_DIR / f"{datetime.now().strftime('%Y%m%d_%H%M%S')}_{filename}"
                 save_path.write_bytes(data)
                 try:
-                    if bill_source == "excel":
-                        new_entries, raw = process_manual_bill_file(save_path, entry_type)
-                    else:
-                        new_entries, raw = process_generated_bill_file(save_path, entry_type)
+                    new_entries, raw = process_generated_bill_file(save_path, entry_type)
                     file_id = uuid.uuid4().hex
                     BILL_FILES[file_id] = {"filename": filename, "entries": new_entries, "raw_extracts": [raw]}
                 except Exception as exc:
@@ -6493,8 +6963,7 @@ class Handler(BaseHTTPRequestHandler):
                     BILL_FILES[file_id] = {"filename": filename, "entries": [error_entry], "raw_extracts": [{"file": filename, "error": str(exc)}]}
             run_dir = rebuild_bill_outputs()
             total_entries = len(active_bill_entries())
-            source_label = "manual Excel" if bill_source == "excel" else "computer-generated/OCR"
-            message = f"Added {len(files)} {source_label} bill file(s). Current bill batch has {total_entries} entr{'y' if total_entries == 1 else 'ies'}."
+            message = f"Added {len(files)} bill file(s). Current bill batch has {total_entries} entr{'y' if total_entries == 1 else 'ies'}."
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
             self.end_headers()
