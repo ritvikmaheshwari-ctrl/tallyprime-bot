@@ -203,6 +203,7 @@ class Entry:
     charge_lines: list[dict] = field(default_factory=list)
     voucher_number: str = ""
     party_gstin: str = ""
+    party_head: str = ""
 
 
 DATE_PATTERNS = [
@@ -3386,6 +3387,7 @@ def extract_cash_spreadsheet(path: Path, undated_receipts_date: str = "") -> tup
         "debit": {"debit", "debit amount", "dr", "withdrawal"},
         "credit": {"credit", "credit amount", "cr", "deposit"},
         "party": {"party name", "party", "party ledger", "ledger name", "account name", "name"},
+        "party_head": {"party head", "party group", "ledger group", "under"},
         "type": {"type", "voucher type", "transaction type", "cash type", "dr cr", "debit credit"},
         "narration": {"narration", "description", "remarks", "particulars", "details"},
     }
@@ -3490,6 +3492,7 @@ def extract_cash_spreadsheet(path: Path, undated_receipts_date: str = "") -> tup
                 narration=narration[:220],
                 confidence="High" if date else "Low",
                 needs_review=needs_review,
+                party_head=clean(cell("party_head")),
             ))
             sheet_entry_count += 1
         sheet_summaries.append({
@@ -3515,6 +3518,33 @@ def extract_cash_spreadsheet(path: Path, undated_receipts_date: str = "") -> tup
         "undated_receipts_date": fallback_date,
         "sheets": sheet_summaries,
     }
+
+
+def filter_cash_entries_by_date(
+    entries: list[Entry],
+    from_date: str = "",
+    to_date: str = "",
+) -> tuple[list[Entry], int, int]:
+    start = normalize_date(from_date)
+    end = normalize_date(to_date)
+    if start and end and start > end:
+        raise ValueError("From date cannot be later than To date.")
+    if not start and not end:
+        return list(entries), 0, 0
+
+    filtered: list[Entry] = []
+    undated_excluded = 0
+    for entry in entries:
+        entry_date = normalize_date(entry.date)
+        if not entry_date:
+            undated_excluded += 1
+            continue
+        if start and entry_date < start:
+            continue
+        if end and entry_date > end:
+            continue
+        filtered.append(entry)
+    return filtered, len(entries) - len(filtered), undated_excluded
 
 
 def process_file(path: Path, bank_ledger_override: str = "") -> tuple[list[Entry], dict]:
@@ -3624,6 +3654,7 @@ def export_entry(entry: Entry) -> Entry:
         charge_lines=list(entry.charge_lines or []),
         voucher_number=(bill_number_from_entry(entry) if entry.source_kind == "Bill" else (entry.voucher_number or "")).strip(),
         party_gstin=(entry.party_gstin or "").strip().upper(),
+        party_head=entry.party_head,
     )
 
 
@@ -4323,6 +4354,16 @@ def write_outputs(entries: list[Entry], raw_extracts: list[dict]) -> Path:
         writer.writerow(reconciliation)
     (run_dir / "reconciliation_summary.json").write_text(json.dumps(reconciliation, indent=2), encoding="utf-8")
     ledger_names: dict[str, str] = {}
+    cash_party_heads: dict[str, str] = {}
+    for entry in entries:
+        if entry.source_kind != "Cash" or not entry.party_head.strip():
+            continue
+        party = entry.party_ledger.strip()
+        head = entry.party_head.strip()
+        previous = cash_party_heads.get(party)
+        if previous and previous.casefold() != head.casefold():
+            raise ValueError(f"Conflicting Party Head values for cash party '{party}': '{previous}' and '{head}'.")
+        cash_party_heads[party] = head
     party_gstins: dict[str, set[str]] = {}
     stock_items: dict[str, dict] = {}
     units: set[str] = set()
@@ -4366,6 +4407,10 @@ def write_outputs(entries: list[Entry], raw_extracts: list[dict]) -> Path:
                 ledger_names[clean] = "Sundry Creditors"
             else:
                 ledger_names[clean] = "Sundry Creditors"
+        if entry.source_kind == "Cash" and entry.party_ledger.strip():
+            ledger_names[entry.party_ledger.strip()] = cash_party_heads.get(entry.party_ledger.strip()) or (
+                "Sundry Debtors" if entry.voucher_type == "Receipt" else "Sundry Creditors"
+            )
         if entry.source_kind == "Bill":
             mapped_party = bill_tally_party(entry)
             if mapped_party:
@@ -4957,6 +5002,7 @@ def update_bill_entry_from_form(
         charge_lines=charge_lines,
         voucher_number=voucher_number[:80],
         party_gstin=entry.party_gstin,
+        party_head=entry.party_head,
     )
 
 
@@ -5000,6 +5046,7 @@ def update_statement_entry_from_form(entry: Entry, form: dict[str, list[str]], p
         charge_lines=[dict(charge) for charge in entry.charge_lines or []],
         voucher_number=voucher_number[:80],
         party_gstin=entry.party_gstin,
+        party_head=submitted("party_head", entry.party_head).strip(),
     )
 
 
@@ -5917,10 +5964,12 @@ def render_cash_page(
         status_class = "ready" if status == "Ready" else "missing"
         rows_html += f"""
         <tr class="cash-row" data-search="{html.escape(search_text)}">
+          <td><input type="checkbox" class="cash-check" aria-label="Select cash row"></td>
           <td title="{html.escape(entry.source_file)}">{html.escape(source_label)}</td>
           <td><select name="{prefix}:voucher_type"><option value="Payment"{payment_selected}>Payment</option><option value="Receipt"{receipt_selected}>Receipt</option></select></td>
           <td><input name="{prefix}:date" value="{html.escape(display_date(entry.date))}" placeholder="{date_format_placeholder(current_date_parse_mode())}"></td>
           <td><input name="{prefix}:party_ledger" value="{html.escape(entry.party_ledger)}"></td>
+          <td><input name="{prefix}:party_head" value="{html.escape(entry.party_head)}" placeholder="Auto"></td>
           <td><input class="num" name="{prefix}:amount" value="{entry.amount:.2f}"></td>
           <td><input name="{prefix}:narration" value="{html.escape(entry.narration)}"></td>
           <td><span class="status {status_class}">{status}</span></td>
@@ -6002,6 +6051,7 @@ button {{ width:fit-content; border:0; border-radius:8px; background:#1967d2; co
 .receipt-only {{ display:flex; align-items:center; gap:10px; flex-wrap:wrap; margin-top:14px; padding:14px; border:1px solid #b7dfc3; border-radius:8px; background:#e6f4ea; }} .receipt-only div {{ flex:1 1 320px; }} .receipt-only a {{ color:#174ea6; background:#fff; text-decoration:none; padding:10px 12px; border-radius:8px; font-weight:700; }}
 .search-form {{ display:flex; gap:10px; align-items:end; flex-wrap:wrap; margin-bottom:14px; }} .search-form label {{ flex:1 1 320px; }} .search-form a,.pagination a {{ color:#174ea6; background:#eef3fe; text-decoration:none; padding:10px 13px; border-radius:8px; font-weight:700; }}
 .pagination {{ display:flex; justify-content:center; align-items:center; gap:14px; flex-wrap:wrap; padding-top:14px; color:#5f6368; }}
+.cash-tools {{ display:flex; gap:10px; align-items:end; flex-wrap:wrap; margin-bottom:14px; }} .cash-tools label {{ min-width:170px; }} .cash-tools input,.cash-tools select {{ min-width:0; }} .cash-tools span {{ align-self:center; }} .cash-check,#cash-select-all {{ width:18px; height:18px; min-width:18px; }}
 .note {{ margin-top:10px; font-size:14px; }} @media(max-width:800px) {{ main {{ padding:20px 12px; }} header {{ flex-direction:column; }} .toolbar input {{ min-width:0; }} .summary {{ grid-template-columns:repeat(2,1fr); }} .date-fix,.upload-form {{ align-items:stretch; flex-direction:column; }} .date-fix input {{ width:100%; }} }}
 </style></head><body><main>
 <header><div><h1>TallyPrime Cash Bot</h1><p>Upload cash entries, review them, and generate TallyPrime XML.</p></div>
@@ -6009,9 +6059,12 @@ button {{ width:fit-content; border:0; border-radius:8px; background:#1967d2; co
 <section class="panel">{message_html}
   <form action="/cash_upload" method="post" enctype="multipart/form-data" class="upload-form">
     <label>Cash Excel<input type="file" name="files" multiple required accept=".csv,.xlsx,.xls"></label>
+    <label>From date<input type="date" name="from_date"></label>
+    <label>To date<input type="date" name="to_date"></label>
+    <label>Default type<select name="default_cash_type"><option value="auto">Auto detect</option><option value="Payment">Payment</option><option value="Receipt">Receipt</option></select></label>
     <button type="submit">Upload and extract</button>
   </form>
-  <p class="note">Payments and receipts are detected automatically from every relevant sheet. <a href="/cash_template.csv">Download template CSV</a></p>
+  <p class="note">Payments and receipts are detected automatically from every relevant sheet. Date filtering checks every row, even when the Excel data is not sorted. Leave either date blank for an open-ended range. <a href="/cash_template.csv">Download template CSV</a></p>
   {summary_html}{period_html}{missing_date_form}{receipt_only_html}{links}
 </section>
 <section class="panel"><div class="toolbar"><h2>Uploaded cash files</h2>{clear_button}</div><div class="table-wrap"><table><thead><tr><th>File</th><th>Entries</th><th>Action</th></tr></thead><tbody>{file_rows or '<tr><td colspan="3">No cash files uploaded yet.</td></tr>'}</tbody></table></div></section>
@@ -6023,11 +6076,26 @@ button {{ width:fit-content; border:0; border-radius:8px; background:#1967d2; co
   </form>
   <form action="/cash_update" method="post">
     <div class="toolbar"><h2>Review cash entries</h2>{update_button}</div>
-    <div class="table-wrap"><table class="review-table"><thead><tr><th>Sheet</th><th>Type</th><th>Date</th><th>Party name</th><th>Amount</th><th>Narration</th><th>Status</th></tr></thead><tbody>{rows_html or '<tr><td colspan="7">No matching cash entries.</td></tr>'}</tbody></table></div>
+    <div class="cash-tools"><label>Bulk column<select id="cash-bulk-column"><option value="voucher_type">Type</option><option value="date">Date</option><option value="party_ledger">Party name</option><option value="party_head">Party head</option><option value="amount">Amount</option><option value="narration">Narration</option></select></label><label>New value<input id="cash-bulk-value" placeholder="Value for selected rows"><select id="cash-bulk-type"><option value="Payment">Payment</option><option value="Receipt">Receipt</option></select></label><button type="button" id="cash-bulk-apply">Apply to selected</button><span id="cash-selected-count">0 rows selected</span></div>
+    <div class="cash-tools"><label>Find in selected column<input id="cash-replace-find" placeholder="Text to change"></label><label>Replace with<input id="cash-replace-with" placeholder="New text"></label><button type="button" id="cash-replace-apply">Replace in selected rows</button><span id="cash-replace-status"></span></div>
+    <div class="table-wrap"><table class="review-table"><thead><tr><th><input type="checkbox" id="cash-select-all" aria-label="Select all rows on this page"></th><th>Sheet</th><th>Type</th><th>Date</th><th>Party name</th><th>Party head (Under)</th><th>Amount</th><th>Narration</th><th>Status</th></tr></thead><tbody>{rows_html or '<tr><td colspan="9">No matching cash entries.</td></tr>'}</tbody></table></div>
   </form>
   {pagination_html}
 </section>
-</main></body></html>"""
+</main><script>
+const cashChecks=()=>Array.from(document.querySelectorAll('.cash-check'));
+const cashSelected=()=>cashChecks().filter(check=>check.checked);
+const cashAll=document.getElementById('cash-select-all');
+const cashBulkColumn=document.getElementById('cash-bulk-column'), cashBulkValue=document.getElementById('cash-bulk-value'), cashBulkType=document.getElementById('cash-bulk-type');
+function cashToggleBulkValue() {{const isType=cashBulkColumn.value==='voucher_type';cashBulkType.hidden=!isType;cashBulkValue.hidden=isType;}}
+cashBulkColumn.addEventListener('change',cashToggleBulkValue);cashToggleBulkValue();
+function cashSync() {{const selected=cashSelected().length, total=cashChecks().length; document.getElementById('cash-selected-count').textContent=`${{selected}} row${{selected===1?'':'s'}} selected`; cashAll.checked=total>0&&selected===total; cashAll.indeterminate=selected>0&&selected<total;}}
+cashAll.addEventListener('change',()=>{{cashChecks().forEach(check=>check.checked=cashAll.checked);cashSync();}});
+cashChecks().forEach(check=>check.addEventListener('change',cashSync));
+function cashInput(check) {{const row=check.closest('tr'),column=document.getElementById('cash-bulk-column').value;return row.querySelector(`[name$=":${{column}}"]`);}}
+document.getElementById('cash-bulk-apply').addEventListener('click',()=>{{const value=cashBulkColumn.value==='voucher_type'?cashBulkType.value:cashBulkValue.value; cashSelected().forEach(check=>{{const input=cashInput(check);if(input) input.value=value;}});}});
+document.getElementById('cash-replace-apply').addEventListener('click',()=>{{const find=document.getElementById('cash-replace-find').value, replacement=document.getElementById('cash-replace-with').value, status=document.getElementById('cash-replace-status');if(!find){{status.textContent='Enter text to find';return;}}let count=0;cashSelected().forEach(check=>{{const input=cashInput(check);if(!input)return;const source=input.value;const parts=source.toLowerCase().split(find.toLowerCase());if(parts.length>1){{let position=0;const segments=[];for(let i=0;i<parts.length-1;i++){{const at=source.toLowerCase().indexOf(find.toLowerCase(),position);segments.push(source.slice(position,at),replacement);position=at+find.length;}}segments.push(source.slice(position));input.value=segments.join('');count+=parts.length-1;}}}});status.textContent=`${{count}} replacement${{count===1?'':'s'}}`;}});
+</script></body></html>"""
     return body.encode("utf-8")
 
 
@@ -6866,12 +6934,53 @@ class Handler(BaseHTTPRequestHandler):
             files, fields = parse_multipart(self.rfile.read(length), self.headers.get("Content-Type", ""))
             set_date_parse_mode("auto")
             CASH_RECEIPT_RUN_DIR = None
+            default_cash_type = fields.get("default_cash_type", "auto")
             errors: list[str] = []
+            from_date = normalize_date(fields.get("from_date", ""))
+            to_date = normalize_date(fields.get("to_date", ""))
+            if from_date and to_date and from_date > to_date:
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.end_headers()
+                self.wfile.write(render_cash_page(
+                    "From date cannot be later than To date. No file was processed.",
+                    is_error=True,
+                ))
+                return
+            rows_before_filter = 0
+            rows_excluded = 0
+            undated_excluded = 0
             for filename, data in files:
                 save_path = UPLOADS_DIR / f"{datetime.now().strftime('%Y%m%d_%H%M%S')}_{filename}"
                 save_path.write_bytes(data)
                 try:
                     entries, raw = extract_cash_spreadsheet(save_path)
+                    if default_cash_type in {"Payment", "Receipt"}:
+                        for entry in entries:
+                            entry.voucher_type = default_cash_type
+                            entry.debit_ledger = "Cash" if default_cash_type == "Receipt" else entry.party_ledger
+                            entry.credit_ledger = entry.party_ledger if default_cash_type == "Receipt" else "Cash"
+                        raw["default_cash_type"] = default_cash_type
+                    original_count = len(entries)
+                    rows_before_filter += original_count
+                    if from_date or to_date:
+                        entries, file_excluded, file_undated_excluded = filter_cash_entries_by_date(
+                            entries,
+                            from_date,
+                            to_date,
+                        )
+                        rows_excluded += file_excluded
+                        undated_excluded += file_undated_excluded
+                        raw["rows_before_date_filter"] = original_count
+                        raw["rows"] = len(entries)
+                        raw["source_rows"] = len(entries)
+                        raw["source_total"] = round(sum(entry.amount for entry in entries), 2)
+                        raw["date_filter"] = {
+                            "from": from_date,
+                            "to": to_date,
+                            "excluded_rows": file_excluded,
+                            "excluded_undated_rows": file_undated_excluded,
+                        }
                     file_id = uuid.uuid4().hex
                     CASH_FILES[file_id] = {"filename": filename, "entries": entries, "raw_extracts": [raw]}
                 except Exception as exc:
@@ -6890,6 +6999,13 @@ class Handler(BaseHTTPRequestHandler):
                     f"Extracted {total_entries} entries: {payment_count} payments and {receipt_count} receipts. "
                     f"XML contains {exported_count} dated entries."
                 )
+                if from_date or to_date:
+                    range_from = human_date(from_date) if from_date else "the earliest date"
+                    range_to = human_date(to_date) if to_date else "the latest date"
+                    message += (
+                        f" Applied date range {range_from} to {range_to} to every extracted row; "
+                        f"{rows_excluded} of {rows_before_filter} rows were outside the range or undated."
+                    )
                 if pending_dates:
                     message += f" {pending_dates} receipts need a date before they can be added to XML."
             self.send_response(200)
