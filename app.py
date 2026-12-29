@@ -1175,9 +1175,10 @@ def parse_hdfc_ocr_bank_statement_text(
         return None
     blocks: list[list[str]] = []
     current: list[str] = []
+    ocr_date_line = re.compile(r"^\s*[oO0-9]{1,2}/[oO0-9]{2,5}(?:/[oO0-9]{2,4})?\b")
     for raw_line in text.splitlines():
-        line = re.sub(r"^[oO](?=\d{1,2}/)", "0", raw_line.strip())
-        if HDFC_TXN_START_RE.match(line):
+        line = re.sub(r"^[oO](?=\d)", "0", raw_line.strip())
+        if ocr_date_line.match(line):
             if current:
                 blocks.append(current)
             current = [line]
@@ -1196,17 +1197,22 @@ def parse_hdfc_ocr_bank_statement_text(
         re.I,
     )
     for block_number, block in enumerate(blocks, start=1):
-        start_match = HDFC_TXN_START_RE.match(block[0])
-        amount_matches = list(HDFC_MONEY_RE.finditer(block[0]))
+        start_match = ocr_date_line.match(block[0])
+        amount_matches = list(HDFC_MONEY_RE.finditer(" ".join(block)))
         if not start_match or len(amount_matches) < 2:
             continue
         amount_match, balance_match = amount_matches[-2:]
-        date = parse_numeric_date_by_mode(start_match.group(1), "dmy")
+        date_token = start_match.group(0).strip().replace("o", "0").replace("O", "0")
+        date_parts = [part for part in date_token.split("/") if part]
+        if len(date_parts) == 2 and len(date_parts[1]) == 4:
+            date_parts = [date_parts[0], date_parts[1][:2], date_parts[1][2:]]
+        date = parse_numeric_date_by_mode("/".join(date_parts), "dmy") if len(date_parts) == 3 else ""
         if not date:
             continue
         amount_value = round(abs(float(amount_match.group(1).replace(",", ""))), 2)
         balance = round(float(balance_match.group(1).replace(",", "")), 2)
-        narration_lines = [block[0][start_match.end():amount_match.start()].strip(" |-")]
+        block_text = " ".join(block)
+        narration_lines = [block_text[start_match.end():amount_match.start()].strip(" |-")]
         for continuation in block[1:]:
             candidate = continuation.strip(" |-")
             if candidate and not footer_or_header.search(candidate) and not re.fullmatch(r"[\d\s,./:-]+", candidate):
@@ -2037,7 +2043,7 @@ def ocr_image_fast(image: Image.Image, language: str = "eng") -> str:
         candidate = ImageOps.autocontrast(crop_non_white(table_crop).convert("L"))
         candidate.save(image_path)
         subprocess.run(
-            [command, str(image_path), str(output_base), "-l", language, "--psm", "6"],
+            [command, str(image_path), str(output_base), "-l", language, "--psm", "11"],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
             check=False,
@@ -2069,7 +2075,7 @@ def extract_text_scanned_pdf(path: Path) -> str:
         return ""
     try:
         file_hash = hashlib.sha256(path.read_bytes()).hexdigest()[:24]
-        cache_path = TMP_DIR / f"scanned_pdf_ocr_{file_hash}.txt"
+        cache_path = TMP_DIR / f"scanned_pdf_ocr_psm11_{file_hash}.txt"
         if cache_path.exists():
             return cache_path.read_text(encoding="utf-8", errors="ignore")
     except OSError:
