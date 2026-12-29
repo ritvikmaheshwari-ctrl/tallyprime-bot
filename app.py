@@ -17,6 +17,7 @@ import xml.etree.ElementTree as ET
 from dataclasses import asdict, dataclass, field
 from datetime import datetime
 from decimal import Decimal, InvalidOperation
+from difflib import SequenceMatcher
 import socket
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -1170,18 +1171,63 @@ def parse_hdfc_ocr_bank_statement_text(
     bank_ledger_override: str = "",
 ) -> tuple[list[Entry], dict] | None:
     """Parse the OCR form of HDFC's image-only statement export."""
+    if "=== OCR PASS SEPARATOR ===" in text:
+        results = [
+            parse_hdfc_ocr_bank_statement_text(path, part, bank_ledger_override)
+            for part in text.split("=== OCR PASS SEPARATOR ===")
+        ]
+        usable = [result for result in results if result]
+        if not usable:
+            return None
+        if len(usable) == 1:
+            return usable[0]
+        primary_entries, primary_raw = usable[0]
+        secondary_entries, secondary_raw = usable[1]
+        merged: list[Entry] = []
+
+        def compact(value: str) -> str:
+            return re.sub(r"[^a-z0-9]", "", value.lower())
+
+        for candidate in primary_entries + secondary_entries:
+            if candidate.amount <= 0:
+                continue
+            duplicate = False
+            for existing in merged:
+                if existing.date != candidate.date:
+                    continue
+                amount_close = abs(existing.amount - candidate.amount) <= max(20.0, abs(candidate.amount) * 0.005)
+                narration_close = SequenceMatcher(
+                    None,
+                    compact(existing.narration),
+                    compact(candidate.narration),
+                ).ratio() > 0.65
+                if amount_close or narration_close:
+                    duplicate = True
+                    break
+            if not duplicate:
+                merged.append(candidate)
+        merged.sort(key=lambda entry: entry.date)
+        merged_raw = dict(primary_raw)
+        merged_raw.update({
+            "kind": "hdfc_scanned_bank_statement_multipass",
+            "rows": len(merged),
+            "ocr_pass_rows": [primary_raw.get("rows", 0), secondary_raw.get("rows", 0)],
+            "ocr_deduplicated_rows": len(primary_entries) + len(secondary_entries) - len(merged),
+        })
+        return merged, merged_raw
     header_text = text[:10000].upper()
     if "HDFC BANK" not in header_text or "STATEMENT OF ACCOUNT" not in header_text:
         return None
     blocks: list[list[str]] = []
     current: list[str] = []
-    ocr_date_line = re.compile(r"^\s*[oO0-9]{1,2}/[oO0-9]{2,5}(?:/[oO0-9]{2,4})?\b")
+    ocr_date_line = re.compile(r"^\s*[A-Za-z0-9]{1,5}/[A-Za-z0-9]{2,5}(?:/[A-Za-z0-9]{2,4})?\b")
+    ocr_date_hint = re.compile(r"[A-Za-z0-9]{1,6}/[A-Za-z0-9]{2,5}(?:/[A-Za-z0-9]{2,4})?")
     for raw_line in text.splitlines():
         line = re.sub(r"^[oO](?=\d)", "0", raw_line.strip())
         current_text = " ".join(current)
         if ocr_date_line.match(line) and current and re.search(r"\bfrom\b|statement of account", current_text, re.I) and not HDFC_MONEY_RE.search(current_text):
             current = [line]
-        elif ocr_date_line.match(line) and current and HDFC_MONEY_RE.search(current_text):
+        elif ocr_date_hint.search(line) and current and HDFC_MONEY_RE.search(current_text):
             if current:
                 blocks.append(current)
             current = [line]
@@ -1207,16 +1253,24 @@ def parse_hdfc_ocr_bank_statement_text(
         if not start_match or len(amount_matches) < 2:
             continue
         amount_match, balance_match = amount_matches[-2:]
-        date_token = start_match.group(0).strip().replace("o", "0").replace("O", "0")
-        date_parts = [part for part in date_token.split("/") if part]
-        if len(date_parts) == 2 and len(date_parts[1]) == 4:
-            date_parts = [date_parts[0], date_parts[1][:2], date_parts[1][2:]]
-        date = parse_numeric_date_by_mode("/".join(date_parts), "dmy") if len(date_parts) == 3 else ""
+        block_text = " ".join(block)
+        date = ""
+        date_candidates = re.findall(r"[0-9OoIl]{1,5}/[0-9OoIl]{2,5}(?:/[0-9OoIl]{2,4})?", block_text)
+        for raw_date in date_candidates:
+            normalized_date = raw_date.translate(str.maketrans({"o": "0", "O": "0", "I": "1", "l": "1"}))
+            date_parts = [part for part in normalized_date.split("/") if part]
+            if len(date_parts) == 2 and len(date_parts[1]) == 4:
+                date_parts = [date_parts[0], date_parts[1][:2], date_parts[1][2:]]
+            if len(date_parts) == 2 and len(date_parts[0]) >= 3:
+                date_parts = [date_parts[0][:-2], date_parts[0][-2:], date_parts[1]]
+            candidate_date = parse_numeric_date_by_mode("/".join(date_parts), "dmy") if len(date_parts) == 3 else ""
+            if candidate_date:
+                date = candidate_date
+                break
         if not date:
             continue
         amount_value = round(abs(float(amount_match.group(1).replace(",", ""))), 2)
         balance = round(float(balance_match.group(1).replace(",", "")), 2)
-        block_text = " ".join(block)
         narration_lines = [block_text[start_match.end():amount_match.start()].strip(" |-")]
         for continuation in block[1:]:
             candidate = continuation.strip(" |-")
@@ -2031,7 +2085,7 @@ def ocr_image(image: Image.Image) -> str:
     return best_text
 
 
-def ocr_image_fast(image: Image.Image, language: str = "eng") -> str:
+def ocr_image_fast(image: Image.Image, language: str = "eng", psm: int = 11) -> str:
     """OCR a normal-orientation bank page once; bank PDFs do not need four rotations."""
     command = tesseract_command()
     if not command:
@@ -2048,7 +2102,7 @@ def ocr_image_fast(image: Image.Image, language: str = "eng") -> str:
         candidate = ImageOps.autocontrast(crop_non_white(table_crop).convert("L"))
         candidate.save(image_path)
         subprocess.run(
-            [command, str(image_path), str(output_base), "-l", language, "--psm", "11"],
+            [command, str(image_path), str(output_base), "-l", language, "--psm", str(psm)],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
             check=False,
@@ -2080,11 +2134,8 @@ def extract_text_scanned_pdf(path: Path) -> str:
         return ""
     try:
         file_hash = hashlib.sha256(path.read_bytes()).hexdigest()[:24]
-        cache_path = TMP_DIR / f"scanned_pdf_ocr_psm11_v2_{file_hash}.txt"
-        if cache_path.exists():
-            return cache_path.read_text(encoding="utf-8", errors="ignore")
     except OSError:
-        cache_path = None
+        file_hash = ""
     poppler_path = poppler_bin_path()
     try:
         kwargs = {"dpi": 120, "first_page": 1, "last_page": 25, "thread_count": 4}
@@ -2094,16 +2145,24 @@ def extract_text_scanned_pdf(path: Path) -> str:
     except Exception:
         return ""
     language = tesseract_languages()
+    passes = (11, 4) if re.search(r"hdfc|bank|statement", path.stem, re.I) else (11,)
+    pass_texts: list[str] = []
     workers = min(8, len(pages))
-    with ThreadPoolExecutor(max_workers=workers) as pool:
-        page_texts = list(pool.map(lambda page: ocr_image_fast(page, language), pages))
-    text = "\n\f\n".join(page_texts).strip()
-    if text and cache_path is not None:
-        try:
-            cache_path.write_text(text, encoding="utf-8")
-        except OSError:
-            pass
-    return text
+    for psm in passes:
+        cache_path = TMP_DIR / f"scanned_pdf_ocr_psm{psm}_v3_{file_hash}.txt" if file_hash else None
+        if cache_path is not None and cache_path.exists():
+            pass_texts.append(cache_path.read_text(encoding="utf-8", errors="ignore"))
+            continue
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            page_texts = list(pool.map(lambda page: ocr_image_fast(page, language, psm), pages))
+        pass_text = "\n\f\n".join(page_texts).strip()
+        if pass_text and cache_path is not None:
+            try:
+                cache_path.write_text(pass_text, encoding="utf-8")
+            except OSError:
+                pass
+        pass_texts.append(pass_text)
+    return "\n\n=== OCR PASS SEPARATOR ===\n\n".join(pass_texts).strip()
 
 
 def extract_text_file(path: Path, password: str = "") -> str:
