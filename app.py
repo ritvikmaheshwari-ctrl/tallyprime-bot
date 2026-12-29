@@ -1220,11 +1220,26 @@ def parse_hdfc_ocr_bank_statement_text(
         # Use extra OCR passes only for recovery. If the source statement
         # exposes a count, stop at that source-derived target; otherwise keep
         # every candidate that is not a duplicate of the stable base.
+        recovery_date_re = re.compile(
+            r"[0-9OoIl]{1,2}[/-][0-9OoIl]{1,2}(?:[/-][0-9OoIl]{2,4}|[0-9OoIl]{2,4})"
+        )
+
+        def clean_recovery_candidate(candidate: Entry) -> bool:
+            # A malformed OCR block can contain several complete transactions
+            # and still have one final amount/balance pair. It must not be
+            # counted as one voucher or used to satisfy the source total.
+            date_tokens = recovery_date_re.findall(candidate.narration or "")
+            if len(date_tokens) > 2:
+                return False
+            if re.search(r"statement\s+summary|generated\s+on|requesting\s+branch|hdfc\s+bank\s+limited", candidate.narration, re.I):
+                return False
+            return True
+
         recovery_candidates = [
             candidate
             for entries, _raw in usable[2:]
             for candidate in entries
-            if candidate.amount > 0 and not is_duplicate(candidate)
+            if candidate.amount > 0 and clean_recovery_candidate(candidate) and not is_duplicate(candidate)
         ]
         expected_total = int(primary_raw.get("expected_transaction_count") or 0)
         if expected_total and len(merged) < expected_total:
@@ -1317,7 +1332,7 @@ def parse_hdfc_ocr_bank_statement_text(
         re.I,
     )
     ocr_date_line = re.compile(
-        r"^\s*(?:[A-Za-z0-9]{1,5}/[A-Za-z0-9]{2,5}(?:/[A-Za-z0-9]{2,4})?|[0-9OoIl]{5,6})\b"
+        r"^\s*(?:[A-Za-z0-9]{1,5}/[A-Za-z0-9]{2,5}(?:/[A-Za-z0-9]{2,4})?|[0-9OoIl]{5,8})\b"
     )
     ocr_date_hint = ocr_date_line
     for raw_line in text.splitlines():
@@ -1360,6 +1375,27 @@ def parse_hdfc_ocr_bank_statement_text(
         # source of dates that were not actually present as row dates.
         raw_row_date = start_match.group(0).strip()
         date = parse_ocr_row_date(raw_row_date)
+        if not date or (
+            statement_period_start
+            and statement_period_end
+            and not statement_period_start <= date <= statement_period_end
+        ):
+            # Some OCR layouts corrupt the first compact date but preserve the
+            # value-date token later in the same row. Use only that row prefix,
+            # never a date from a later transaction block.
+            row_prefix = block_text[:amount_match.start()]
+            for date_match in re.finditer(
+                r"[0-9OoIl]{1,2}[/-][0-9OoIl]{1,2}(?:[/-][0-9OoIl]{2,4}|[0-9OoIl]{2,4})",
+                row_prefix,
+            ):
+                candidate_date = parse_ocr_row_date(date_match.group(0))
+                if candidate_date and (
+                    not statement_period_start
+                    or not statement_period_end
+                    or statement_period_start <= candidate_date <= statement_period_end
+                ):
+                    date = candidate_date
+                    break
         if not date:
             continue
         if statement_period_start and statement_period_end and not (
