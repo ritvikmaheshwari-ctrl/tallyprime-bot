@@ -1182,13 +1182,13 @@ def parse_hdfc_ocr_bank_statement_text(
         if len(usable) == 1:
             return usable[0]
         primary_entries, primary_raw = usable[0]
-        secondary_entries, secondary_raw = usable[1]
+        all_entries = [entry for entries, _raw in usable for entry in entries]
         merged: list[Entry] = []
 
         def compact(value: str) -> str:
             return re.sub(r"[^a-z0-9]", "", value.lower())
 
-        for candidate in primary_entries + secondary_entries:
+        for candidate in all_entries:
             if candidate.amount <= 0:
                 continue
             duplicate = False
@@ -1211,8 +1211,8 @@ def parse_hdfc_ocr_bank_statement_text(
         merged_raw.update({
             "kind": "hdfc_scanned_bank_statement_multipass",
             "rows": len(merged),
-            "ocr_pass_rows": [primary_raw.get("rows", 0), secondary_raw.get("rows", 0)],
-            "ocr_deduplicated_rows": len(primary_entries) + len(secondary_entries) - len(merged),
+            "ocr_pass_rows": [raw.get("rows", 0) for _entries, raw in usable],
+            "ocr_deduplicated_rows": len(all_entries) - len(merged),
         })
         return merged, merged_raw
     header_text = text[:10000].upper()
@@ -1237,6 +1237,15 @@ def parse_hdfc_ocr_bank_statement_text(
                 statement_period_start = normalized
             else:
                 statement_period_end = normalized
+
+    summary_count_match = re.search(
+        r"\bdr\s*count\s*[:\-]?\s*([0-9,]+).*?\bcr\s*count\s*[:\-]?\s*([0-9,]+)",
+        text[:16000],
+        re.I | re.S,
+    )
+    expected_dr_count = int(summary_count_match.group(1).replace(",", "")) if summary_count_match else 0
+    expected_cr_count = int(summary_count_match.group(2).replace(",", "")) if summary_count_match else 0
+    expected_transaction_count = expected_dr_count + expected_cr_count
 
     blocks: list[list[str]] = []
     current: list[str] = []
@@ -1361,6 +1370,10 @@ def parse_hdfc_ocr_bank_statement_text(
         "balance_mismatch_rows": balance_mismatch_rows,
         "statement_period_start": statement_period_start,
         "statement_period_end": statement_period_end,
+        "expected_dr_count": expected_dr_count,
+        "expected_cr_count": expected_cr_count,
+        "expected_transaction_count": expected_transaction_count,
+        "transaction_count_difference": expected_transaction_count - len(entries) if expected_transaction_count else 0,
         "opening_balance": opening_balance,
         "closing_balance": parsed_rows[-1]["balance"],
         "bank_ledger_name": bank_ledger_name,
@@ -2169,7 +2182,9 @@ def extract_text_scanned_pdf(path: Path) -> str:
     except Exception:
         return ""
     language = tesseract_languages()
-    passes = (11, 4) if re.search(r"hdfc|bank|statement", path.stem, re.I) else (11,)
+    # Different Tesseract page segmentation modes recover different rows from
+    # scanned statements.  The parser deduplicates these passes afterward.
+    passes = (11, 4, 6) if re.search(r"hdfc|bank|statement", path.stem, re.I) else (11,)
     pass_texts: list[str] = []
     workers = min(8, len(pages))
     for psm in passes:
