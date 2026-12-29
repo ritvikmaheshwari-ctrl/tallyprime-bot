@@ -1218,6 +1218,26 @@ def parse_hdfc_ocr_bank_statement_text(
     header_text = text[:10000].upper()
     if "HDFC BANK" not in header_text or "STATEMENT OF ACCOUNT" not in header_text:
         return None
+
+    # OCR can mistake dates embedded in narration or balances for the row date.
+    # Restrict accepted rows to the statement period when the header exposes it.
+    period_date_re = r"[0-9OoIl]{1,2}[/-][0-9OoIl]{1,2}[/-][0-9OoIl]{2,4}"
+    period_match = re.search(
+        rf"\bfrom\s*[:\-]?\s*({period_date_re}).{{0,120}}?\bto\s*[:\-]?\s*({period_date_re})",
+        text[:12000],
+        re.I | re.S,
+    )
+    statement_period_start = ""
+    statement_period_end = ""
+    if period_match:
+        for raw_period_date, target in zip(period_match.groups(), ("start", "end")):
+            cleaned = raw_period_date.translate(str.maketrans({"o": "0", "O": "0", "I": "1", "l": "1"}))
+            normalized = normalize_numeric_date_text(cleaned, month_first=False)
+            if target == "start":
+                statement_period_start = normalized
+            else:
+                statement_period_end = normalized
+
     blocks: list[list[str]] = []
     current: list[str] = []
     ocr_date_line = re.compile(r"^\s*[A-Za-z0-9]{1,5}/[A-Za-z0-9]{2,5}(?:/[A-Za-z0-9]{2,4})?\b")
@@ -1254,20 +1274,22 @@ def parse_hdfc_ocr_bank_statement_text(
             continue
         amount_match, balance_match = amount_matches[-2:]
         block_text = " ".join(block)
-        date = ""
-        date_candidates = re.findall(r"[0-9OoIl]{1,5}/[0-9OoIl]{2,5}(?:/[0-9OoIl]{2,4})?", block_text)
-        for raw_date in date_candidates:
-            normalized_date = raw_date.translate(str.maketrans({"o": "0", "O": "0", "I": "1", "l": "1"}))
-            date_parts = [part for part in normalized_date.split("/") if part]
-            if len(date_parts) == 2 and len(date_parts[1]) == 4:
-                date_parts = [date_parts[0], date_parts[1][:2], date_parts[1][2:]]
-            if len(date_parts) == 2 and len(date_parts[0]) >= 3:
-                date_parts = [date_parts[0][:-2], date_parts[0][-2:], date_parts[1]]
-            candidate_date = parse_numeric_date_by_mode("/".join(date_parts), "dmy") if len(date_parts) == 3 else ""
-            if candidate_date:
-                date = candidate_date
-                break
+        # The transaction date must be the first token on the transaction row.
+        # Never search the full narration for a replacement date: that was the
+        # source of dates that were not actually present as row dates.
+        raw_row_date = start_match.group(0).strip()
+        normalized_date = raw_row_date.translate(str.maketrans({"o": "0", "O": "0", "I": "1", "l": "1"}))
+        date_parts = [part for part in re.split(r"[/-]", normalized_date) if part]
+        if len(date_parts) == 2 and len(date_parts[1]) == 4:
+            date_parts = [date_parts[0], date_parts[1][:2], date_parts[1][2:]]
+        if len(date_parts) == 2 and len(date_parts[0]) >= 3:
+            date_parts = [date_parts[0][:-2], date_parts[0][-2:], date_parts[1]]
+        date = parse_numeric_date_by_mode("/".join(date_parts), "dmy") if len(date_parts) == 3 else ""
         if not date:
+            continue
+        if statement_period_start and statement_period_end and not (
+            statement_period_start <= date <= statement_period_end
+        ):
             continue
         amount_value = round(abs(float(amount_match.group(1).replace(",", ""))), 2)
         balance = round(float(balance_match.group(1).replace(",", "")), 2)
@@ -1337,6 +1359,8 @@ def parse_hdfc_ocr_bank_statement_text(
         "rows": len(entries),
         "ocr_rows_detected": len(parsed_rows),
         "balance_mismatch_rows": balance_mismatch_rows,
+        "statement_period_start": statement_period_start,
+        "statement_period_end": statement_period_end,
         "opening_balance": opening_balance,
         "closing_balance": parsed_rows[-1]["balance"],
         "bank_ledger_name": bank_ledger_name,
