@@ -2537,18 +2537,13 @@ def extract_text_scanned_pdf(path: Path) -> str:
     pass_texts: list[str] = []
     workers = min(8, len(pages))
     for psm in passes:
-        cache_path = TMP_DIR / f"scanned_pdf_ocr_psm{psm}_v3_{file_hash}.txt" if file_hash else None
-        if cache_path is not None and cache_path.exists():
-            pass_texts.append(cache_path.read_text(encoding="utf-8", errors="ignore"))
-            continue
+        # OCR must be performed from the uploaded PDF on every processing run.
+        # Cached OCR text can outlive an edited/replaced upload and make rows
+        # appear to come from a different source file.
+        cache_path = None
         with ThreadPoolExecutor(max_workers=workers) as pool:
             page_texts = list(pool.map(lambda page: ocr_image_fast(page, language, psm), pages))
         pass_text = "\n\f\n".join(page_texts).strip()
-        if pass_text and cache_path is not None:
-            try:
-                cache_path.write_text(pass_text, encoding="utf-8")
-            except OSError:
-                pass
         pass_texts.append(pass_text)
     return "\n\n=== OCR PASS SEPARATOR ===\n\n".join(pass_texts).strip()
 
