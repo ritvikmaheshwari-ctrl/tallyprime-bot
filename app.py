@@ -2080,7 +2080,7 @@ def extract_text_scanned_pdf(path: Path) -> str:
         return ""
     try:
         file_hash = hashlib.sha256(path.read_bytes()).hexdigest()[:24]
-        cache_path = TMP_DIR / f"scanned_pdf_ocr_psm11_{file_hash}.txt"
+        cache_path = TMP_DIR / f"scanned_pdf_ocr_psm11_v2_{file_hash}.txt"
         if cache_path.exists():
             return cache_path.read_text(encoding="utf-8", errors="ignore")
     except OSError:
