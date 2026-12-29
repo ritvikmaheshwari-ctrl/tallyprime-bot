@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import csv
+from concurrent.futures import ThreadPoolExecutor
 import copy
 import hashlib
 import html
@@ -1163,6 +1164,121 @@ def parse_generic_bank_statement_text(path: Path, text: str, bank_ledger_overrid
     }
 
 
+def parse_hdfc_ocr_bank_statement_text(
+    path: Path,
+    text: str,
+    bank_ledger_override: str = "",
+) -> tuple[list[Entry], dict] | None:
+    """Parse the OCR form of HDFC's image-only statement export."""
+    header_text = text[:10000].upper()
+    if "HDFC BANK" not in header_text or "STATEMENT OF ACCOUNT" not in header_text:
+        return None
+    blocks: list[list[str]] = []
+    current: list[str] = []
+    for raw_line in text.splitlines():
+        line = re.sub(r"^[oO](?=\d{1,2}/)", "0", raw_line.strip())
+        if HDFC_TXN_START_RE.match(line):
+            if current:
+                blocks.append(current)
+            current = [line]
+        elif current:
+            current.append(line)
+    if current:
+        blocks.append(current)
+
+    parsed_rows: list[dict] = []
+    footer_or_header = re.compile(
+        r"statement of account|account branch|address|city|state|phone no|email|cust id|account no|"
+        r"a/c open date|account status|joint holders|nomination|od limit|currency|hdfc bank|"
+        r"withdrawal amt|deposit amt|closing balance|value dt|^page no|^from\s*:|^to\s*:|"
+        r"opening balance|statement summary|generated on|this is a computer generated|registered office|"
+        r"contents of this statement|please examine|end of statement",
+        re.I,
+    )
+    for block_number, block in enumerate(blocks, start=1):
+        start_match = HDFC_TXN_START_RE.match(block[0])
+        amount_matches = list(HDFC_MONEY_RE.finditer(block[0]))
+        if not start_match or len(amount_matches) < 2:
+            continue
+        amount_match, balance_match = amount_matches[-2:]
+        date = parse_numeric_date_by_mode(start_match.group(1), "dmy")
+        if not date:
+            continue
+        amount_value = round(abs(float(amount_match.group(1).replace(",", ""))), 2)
+        balance = round(float(balance_match.group(1).replace(",", "")), 2)
+        narration_lines = [block[0][start_match.end():amount_match.start()].strip(" |-")]
+        for continuation in block[1:]:
+            candidate = continuation.strip(" |-")
+            if candidate and not footer_or_header.search(candidate) and not re.fullmatch(r"[\d\s,./:-]+", candidate):
+                narration_lines.append(candidate)
+        narration = re.sub(r"\s+", " ", " ".join(narration_lines)).strip(" -|")[:220]
+        direction_text = narration.lower()
+        parsed_rows.append({
+            "date": date,
+            "amount": amount_value,
+            "balance": balance,
+            "narration": narration,
+            "first_direction": "Receipt" if re.search(r"deposit|credit|receipt|neft cr", direction_text) else "Payment",
+        })
+    if not parsed_rows:
+        return None
+
+    bank_ledger_name = bank_ledger_override.strip() or "HDFC Bank"
+    entries: list[Entry] = []
+    receipt_total = 0.0
+    payment_total = 0.0
+    first_balance = float(parsed_rows[0]["balance"])
+    first_amount = float(parsed_rows[0]["amount"])
+    first_type = str(parsed_rows[0]["first_direction"])
+    opening_balance = round(first_balance - first_amount if first_type == "Receipt" else first_balance + first_amount, 2)
+    previous_balance = opening_balance
+    balance_mismatch_rows = 0
+    for index, row in enumerate(parsed_rows):
+        amount_value = float(row["amount"])
+        balance = float(row["balance"])
+        if index == 0:
+            voucher_type = first_type
+        else:
+            change = round(balance - previous_balance, 2)
+            if abs(change) >= 0.01 and abs(abs(change) - amount_value) <= 0.10:
+                voucher_type = "Receipt" if change > 0 else "Payment"
+            else:
+                balance_mismatch_rows += 1
+                direction_text = str(row["narration"]).lower()
+                voucher_type = "Receipt" if re.search(r"deposit|credit|receipt|neft cr", direction_text) else "Payment"
+        if voucher_type == "Receipt":
+            receipt_total = round(receipt_total + amount_value, 2)
+        else:
+            payment_total = round(payment_total + amount_value, 2)
+        entries.append(Entry(
+            source_file=path.name,
+            source_kind="Bank Statement",
+            voucher_type=voucher_type,
+            date=str(row["date"]),
+            party_ledger=DEFAULT_SUSPENSE_LEDGER,
+            debit_ledger=bank_ledger_name if voucher_type == "Receipt" else DEFAULT_SUSPENSE_LEDGER,
+            credit_ledger=DEFAULT_SUSPENSE_LEDGER if voucher_type == "Receipt" else bank_ledger_name,
+            amount=amount_value,
+            narration=str(row["narration"]) or f"Imported from {path.name}",
+            confidence="Medium",
+            needs_review="Yes",
+        ))
+        previous_balance = balance
+    if not entries:
+        return None
+    return entries, {
+        "file": path.name,
+        "kind": "hdfc_scanned_bank_statement",
+        "rows": len(entries),
+        "ocr_rows_detected": len(parsed_rows),
+        "balance_mismatch_rows": balance_mismatch_rows,
+        "opening_balance": opening_balance,
+        "closing_balance": parsed_rows[-1]["balance"],
+        "bank_ledger_name": bank_ledger_name,
+        "needs_review": True,
+    }
+
+
 def parse_hdfc_bank_statement_pdf(
     path: Path,
     text: str,
@@ -1178,7 +1294,7 @@ def parse_hdfc_bank_statement_pdf(
     layout_upper = layout_text.upper()
     required_headers = ("CHQ./REF.NO.", "WITHDRAWAL AMT.", "DEPOSIT AMT.", "CLOSING BALANCE")
     if not all(header in layout_upper for header in required_headers):
-        return None
+        return parse_hdfc_ocr_bank_statement_text(path, text, bank_ledger_override)
 
     header_line = next(
         (
@@ -1718,16 +1834,26 @@ def extract_spreadsheet(path: Path, bank_ledger_override: str = "") -> tuple[lis
     }
 
 
-def extract_text_pdf(path: Path) -> str:
+def pdf_reader(path: Path, password: str = "") -> PdfReader:
     reader = PdfReader(str(path))
+    if reader.is_encrypted:
+        if not password:
+            raise ValueError("This PDF is password-protected. Enter its password in the PDF password field and upload it again.")
+        if not reader.decrypt(password):
+            raise ValueError("The PDF password is incorrect. Check it and upload the file again.")
+    return reader
+
+
+def extract_text_pdf(path: Path, password: str = "") -> str:
+    reader = pdf_reader(path, password)
     chunks = []
     for page in reader.pages:
         chunks.append(page.extract_text() or "")
     return "\n\f\n".join(chunks).strip()
 
 
-def extract_text_pdf_layout(path: Path) -> str:
-    reader = PdfReader(str(path))
+def extract_text_pdf_layout(path: Path, password: str = "") -> str:
+    reader = pdf_reader(path, password)
     chunks = []
     for page in reader.pages:
         try:
@@ -1894,6 +2020,42 @@ def ocr_image(image: Image.Image) -> str:
     return best_text
 
 
+def ocr_image_fast(image: Image.Image, language: str = "eng") -> str:
+    """OCR a normal-orientation bank page once; bank PDFs do not need four rotations."""
+    command = tesseract_command()
+    if not command:
+        return easyocr_image(image)
+    token = uuid.uuid4().hex
+    image_path = TMP_DIR / f"{token}_fast_page.png"
+    output_base = TMP_DIR / f"{token}_fast_ocr"
+    output_file = output_base.with_suffix(".txt")
+    try:
+        # HDFC statement pages are already high-contrast; avoid the 2200px upscale
+        # used by invoice OCR because it makes a multi-page bank statement crawl.
+        width, height = image.size
+        table_crop = image.crop((int(width * 0.03), int(height * 0.18), int(width * 0.98), int(height * 0.95)))
+        candidate = ImageOps.autocontrast(crop_non_white(table_crop).convert("L"))
+        candidate.save(image_path)
+        subprocess.run(
+            [command, str(image_path), str(output_base), "-l", language, "--psm", "6"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=False,
+            timeout=8,
+            env={**os.environ, "OMP_THREAD_LIMIT": "1"},
+        )
+        return output_file.read_text(encoding="utf-8", errors="ignore") if output_file.exists() else ""
+    except Exception:
+        return ""
+    finally:
+        for candidate in (image_path, output_file):
+            try:
+                if candidate.exists():
+                    candidate.unlink()
+            except OSError:
+                pass
+
+
 def extract_text_image(path: Path) -> str:
     try:
         with Image.open(path) as image:
@@ -1905,20 +2067,37 @@ def extract_text_image(path: Path) -> str:
 def extract_text_scanned_pdf(path: Path) -> str:
     if not tesseract_command():
         return ""
+    try:
+        file_hash = hashlib.sha256(path.read_bytes()).hexdigest()[:24]
+        cache_path = TMP_DIR / f"scanned_pdf_ocr_{file_hash}.txt"
+        if cache_path.exists():
+            return cache_path.read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        cache_path = None
     poppler_path = poppler_bin_path()
     try:
-        kwargs = {"dpi": 240, "first_page": 1, "last_page": 25}
+        kwargs = {"dpi": 120, "first_page": 1, "last_page": 25, "thread_count": 4}
         if poppler_path:
             kwargs["poppler_path"] = poppler_path
         pages = convert_from_path(str(path), **kwargs)
     except Exception:
         return ""
-    return "\n\f\n".join(ocr_image(page) for page in pages).strip()
+    language = tesseract_languages()
+    workers = min(8, len(pages))
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        page_texts = list(pool.map(lambda page: ocr_image_fast(page, language), pages))
+    text = "\n\f\n".join(page_texts).strip()
+    if text and cache_path is not None:
+        try:
+            cache_path.write_text(text, encoding="utf-8")
+        except OSError:
+            pass
+    return text
 
 
-def extract_text_file(path: Path) -> str:
+def extract_text_file(path: Path, password: str = "") -> str:
     if path.suffix.lower() == ".pdf":
-        text = extract_text_pdf(path)
+        text = extract_text_pdf(path, password)
         return text if text_is_readable(text) else extract_text_scanned_pdf(path)
     if path.suffix.lower() in {".jpg", ".jpeg", ".png", ".bmp", ".tif", ".tiff", ".webp"}:
         return extract_text_image(path)
@@ -3303,10 +3482,10 @@ try {{
     return output if output.exists() else None
 
 
-def process_bill_file(path: Path, entry_type: str = "purchase") -> tuple[list[Entry], dict]:
+def process_bill_file(path: Path, entry_type: str = "purchase", pdf_password: str = "") -> tuple[list[Entry], dict]:
     suffix = path.suffix.lower()
     if suffix in {".pdf", ".txt", ".jpg", ".jpeg", ".png", ".bmp", ".tif", ".tiff", ".webp"}:
-        text = extract_text_file(path)
+        text = extract_text_file(path, pdf_password)
         if is_bank_statement_text(text):
             return parse_bank_statement_text(path, text, infer_bank_ledger_name(text))
         ledger_register = extract_ledger_register_text(path, text, entry_type)
@@ -3350,10 +3529,10 @@ def process_manual_bill_file(path: Path, entry_type: str = "purchase") -> tuple[
     return process_bill_file(path, entry_type)
 
 
-def process_generated_bill_file(path: Path, entry_type: str = "purchase") -> tuple[list[Entry], dict]:
+def process_generated_bill_file(path: Path, entry_type: str = "purchase", pdf_password: str = "") -> tuple[list[Entry], dict]:
     if path.suffix.lower() in {".csv", ".xlsx", ".xls"}:
-        return process_bill_file(path, entry_type)
-    return process_bill_file(path, entry_type)
+        return process_bill_file(path, entry_type, pdf_password)
+    return process_bill_file(path, entry_type, pdf_password)
 
 
 def extract_cash_spreadsheet(path: Path, undated_receipts_date: str = "") -> tuple[list[Entry], dict]:
@@ -3547,12 +3726,12 @@ def filter_cash_entries_by_date(
     return filtered, len(entries) - len(filtered), undated_excluded
 
 
-def process_file(path: Path, bank_ledger_override: str = "") -> tuple[list[Entry], dict]:
+def process_file(path: Path, bank_ledger_override: str = "", pdf_password: str = "") -> tuple[list[Entry], dict]:
     suffix = path.suffix.lower()
     if suffix in {".csv", ".xlsx", ".xls"}:
         return extract_spreadsheet(path, bank_ledger_override)
     if suffix in {".pdf", ".txt"}:
-        text = extract_text_file(path)
+        text = extract_text_file(path, pdf_password)
         if is_bank_statement_text(text):
             return parse_bank_statement_text(path, text, bank_ledger_override)
         generic_entries, generic_raw = parse_generic_bank_statement_text(path, text, bank_ledger_override)
@@ -5228,6 +5407,9 @@ def render_page(message: str = "", run_dir: Path | None = None, entries: list[En
           </label>
           <label>To date
             <input class="date-text-input" type="text" name="date_to" id="dateToInput" placeholder="{date_placeholder}" inputmode="numeric">
+          </label>
+          <label>PDF password (optional)
+            <input type="password" name="pdf_password" placeholder="Only for protected PDFs" autocomplete="off">
           </label>
         </div>
         <label class="checkline">
@@ -7127,7 +7309,7 @@ class Handler(BaseHTTPRequestHandler):
             save_path = UPLOADS_DIR / f"{datetime.now().strftime('%Y%m%d_%H%M%S')}_{filename}"
             save_path.write_bytes(data)
             try:
-                new_entries, raw = process_file(save_path, bank_ledger_override)
+                new_entries, raw = process_file(save_path, bank_ledger_override, fields.get("pdf_password", "").strip())
                 new_entries = filter_entries_by_date(new_entries, fields.get("date_from", ""), fields.get("date_to", ""))
                 file_id = uuid.uuid4().hex
                 ACTIVE_FILES[file_id] = {"filename": filename, "entries": new_entries, "raw_extracts": [raw]}
