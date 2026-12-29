@@ -1183,18 +1183,18 @@ def parse_hdfc_ocr_bank_statement_text(
         if len(usable) == 1:
             return usable[0]
         primary_entries, primary_raw = usable[0]
-        all_entries = [entry for entries, _raw in usable for entry in entries]
         merged: list[Entry] = []
 
         def compact(value: str) -> str:
             return re.sub(r"[^a-z0-9]", "", value.lower())
 
-        for candidate in all_entries:
-            if candidate.amount <= 0:
-                continue
-            duplicate = False
+        def is_duplicate(candidate: Entry) -> bool:
             for existing in merged:
-                if existing.date != candidate.date:
+                if existing.date != candidate.date and not (
+                    existing.source_balance > 0
+                    and candidate.source_balance > 0
+                    and abs(existing.source_balance - candidate.source_balance) <= 0.10
+                ):
                     continue
                 amount_close = abs(existing.amount - candidate.amount) <= max(20.0, abs(candidate.amount) * 0.005)
                 balance_close = (
@@ -1207,13 +1207,46 @@ def parse_hdfc_ocr_bank_statement_text(
                     compact(existing.narration),
                     compact(candidate.narration),
                 ).ratio() > 0.65
-                if balance_close or (
-                    amount_close and (narration_close or existing.date == candidate.date)
-                ):
-                    duplicate = True
-                    break
-            if not duplicate:
+                if balance_close or (amount_close and (narration_close or existing.date == candidate.date)):
+                    return True
+            return False
+
+        for candidate in primary_entries + usable[1][0]:
+            if candidate.amount <= 0:
+                continue
+            if not is_duplicate(candidate):
                 merged.append(candidate)
+
+        # Use extra OCR passes only for recovery. If the source statement
+        # exposes a count, stop at that source-derived target; otherwise keep
+        # every candidate that is not a duplicate of the stable base.
+        recovery_candidates = [
+            candidate
+            for entries, _raw in usable[2:]
+            for candidate in entries
+            if candidate.amount > 0 and not is_duplicate(candidate)
+        ]
+        expected_total = int(primary_raw.get("expected_transaction_count") or 0)
+        if expected_total and len(merged) < expected_total:
+            existing_balances = [entry.source_balance for entry in merged if entry.source_balance > 0]
+
+            def recovery_score(candidate: Entry) -> tuple[int, int, str]:
+                balance_links = sum(
+                    1
+                    for balance in existing_balances
+                    if abs(abs(candidate.source_balance - balance) - candidate.amount) <= 0.10
+                ) if candidate.source_balance > 0 else 0
+                return balance_links, len(candidate.narration), candidate.date
+
+            recovery_candidates.sort(key=recovery_score, reverse=True)
+            needed = expected_total - len(merged)
+            for candidate in recovery_candidates[:needed]:
+                merged.append(candidate)
+        else:
+            merged.extend(recovery_candidates)
+        all_entries = primary_entries + usable[1][0] + [
+            candidate for entries, _raw in usable[2:] for candidate in entries
+        ]
         merged.sort(key=lambda entry: entry.date)
         merged_raw = dict(primary_raw)
         merged_raw.update({
@@ -1231,6 +1264,20 @@ def parse_hdfc_ocr_bank_statement_text(
     header_text = text[:10000].upper()
     if "HDFC BANK" not in header_text or "STATEMENT OF ACCOUNT" not in header_text:
         return None
+
+    def parse_ocr_row_date(raw_value: str) -> str:
+        cleaned = raw_value.translate(str.maketrans({"o": "0", "O": "0", "I": "1", "l": "1"}))
+        compact = re.sub(r"[^0-9]", "", cleaned)
+        if len(compact) == 5:
+            cleaned = f"{compact[0]}/{compact[1:3]}/{compact[3:]}"
+        elif len(compact) == 6 and "/" not in cleaned and "-" not in cleaned:
+            cleaned = f"{compact[:2]}/{compact[2:4]}/{compact[4:]}"
+        parts = [part for part in re.split(r"[/-]", cleaned) if part]
+        if len(parts) == 2 and len(parts[1]) == 4:
+            parts = [parts[0], parts[1][:2], parts[1][2:]]
+        if len(parts) == 2 and len(parts[0]) >= 3:
+            parts = [parts[0][:-2], parts[0][-2:], parts[1]]
+        return parse_numeric_date_by_mode("/".join(parts), "dmy") if len(parts) == 3 else ""
 
     # OCR can mistake dates embedded in narration or balances for the row date.
     # Restrict accepted rows to the statement period when the header exposes it.
@@ -1264,12 +1311,22 @@ def parse_hdfc_ocr_bank_statement_text(
 
     blocks: list[list[str]] = []
     current: list[str] = []
-    ocr_date_line = re.compile(r"^\s*[A-Za-z0-9]{1,5}/[A-Za-z0-9]{2,5}(?:/[A-Za-z0-9]{2,4})?\b")
-    ocr_date_hint = re.compile(r"[A-Za-z0-9]{1,6}/[A-Za-z0-9]{2,5}(?:/[A-Za-z0-9]{2,4})?")
+    ocr_footer_boundary = re.compile(
+        r"statement summary|generated on|generated by|requesting branch|this is a computer generated|"
+        r"hdfc bank limited|end of statement",
+        re.I,
+    )
+    ocr_date_line = re.compile(
+        r"^\s*(?:[A-Za-z0-9]{1,5}/[A-Za-z0-9]{2,5}(?:/[A-Za-z0-9]{2,4})?|[0-9OoIl]{5,6})\b"
+    )
+    ocr_date_hint = ocr_date_line
     for raw_line in text.splitlines():
         line = re.sub(r"^[oO](?=\d)", "0", raw_line.strip())
         current_text = " ".join(current)
-        if ocr_date_line.match(line) and current and re.search(r"\bfrom\b|statement of account", current_text, re.I) and not HDFC_MONEY_RE.search(current_text):
+        if current and ocr_footer_boundary.search(line):
+            blocks.append(current)
+            current = []
+        elif ocr_date_line.match(line) and current and re.search(r"\bfrom\b|statement of account", current_text, re.I) and not HDFC_MONEY_RE.search(current_text):
             current = [line]
         elif ocr_date_hint.search(line) and current and HDFC_MONEY_RE.search(current_text):
             if current:
@@ -1302,13 +1359,7 @@ def parse_hdfc_ocr_bank_statement_text(
         # Never search the full narration for a replacement date: that was the
         # source of dates that were not actually present as row dates.
         raw_row_date = start_match.group(0).strip()
-        normalized_date = raw_row_date.translate(str.maketrans({"o": "0", "O": "0", "I": "1", "l": "1"}))
-        date_parts = [part for part in re.split(r"[/-]", normalized_date) if part]
-        if len(date_parts) == 2 and len(date_parts[1]) == 4:
-            date_parts = [date_parts[0], date_parts[1][:2], date_parts[1][2:]]
-        if len(date_parts) == 2 and len(date_parts[0]) >= 3:
-            date_parts = [date_parts[0][:-2], date_parts[0][-2:], date_parts[1]]
-        date = parse_numeric_date_by_mode("/".join(date_parts), "dmy") if len(date_parts) == 3 else ""
+        date = parse_ocr_row_date(raw_row_date)
         if not date:
             continue
         if statement_period_start and statement_period_end and not (
@@ -1322,7 +1373,7 @@ def parse_hdfc_ocr_bank_statement_text(
             candidate = continuation.strip(" |-")
             if candidate and not footer_or_header.search(candidate) and not re.fullmatch(r"[\d\s,./:-]+", candidate):
                 narration_lines.append(candidate)
-        narration = re.sub(r"\s+", " ", " ".join(narration_lines)).strip(" -|")[:220]
+        narration = re.sub(r"\s+", " ", " ".join(narration_lines)).strip(" -|")[:1000]
         direction_text = narration.lower()
         parsed_rows.append({
             "date": date,
@@ -1473,7 +1524,7 @@ def parse_hdfc_bank_statement_pdf(
             if not candidate or footer_or_header.search(candidate) or re.fullmatch(r"[\d\s,./:-]+", candidate):
                 continue
             narration_lines.append(candidate)
-        narration = re.sub(r"\s+", " ", " ".join(narration_lines)).strip(" -|")[:220]
+        narration = re.sub(r"\s+", " ", " ".join(narration_lines)).strip(" -|")[:1000]
         parsed_rows.append({
             "date": date,
             "amount": amount_value,
@@ -2198,9 +2249,9 @@ def extract_text_scanned_pdf(path: Path) -> str:
     except Exception:
         return ""
     language = tesseract_languages()
-    # These two passes complement each other while keeping ambiguous OCR rows
-    # out of the import. The parser deduplicates their shared rows afterward.
-    passes = (11, 4) if re.search(r"hdfc|bank|statement", path.stem, re.I) else (11,)
+    # Multiple passes recover rows with different OCR layouts. Recovery is
+    # reconciled against the source summary when the source provides one.
+    passes = (11, 4, 6) if re.search(r"hdfc|bank|statement", path.stem, re.I) else (11,)
     pass_texts: list[str] = []
     workers = min(8, len(pages))
     for psm in passes:
