@@ -206,6 +206,7 @@ class Entry:
     voucher_number: str = ""
     party_gstin: str = ""
     party_head: str = ""
+    source_balance: float = 0.0
 
 
 DATE_PATTERNS = [
@@ -1196,12 +1197,19 @@ def parse_hdfc_ocr_bank_statement_text(
                 if existing.date != candidate.date:
                     continue
                 amount_close = abs(existing.amount - candidate.amount) <= max(20.0, abs(candidate.amount) * 0.005)
+                balance_close = (
+                    existing.source_balance > 0
+                    and candidate.source_balance > 0
+                    and abs(existing.source_balance - candidate.source_balance) <= 0.10
+                )
                 narration_close = SequenceMatcher(
                     None,
                     compact(existing.narration),
                     compact(candidate.narration),
                 ).ratio() > 0.65
-                if amount_close or narration_close:
+                if balance_close or (
+                    amount_close and (narration_close or existing.date == candidate.date)
+                ):
                     duplicate = True
                     break
             if not duplicate:
@@ -1213,6 +1221,11 @@ def parse_hdfc_ocr_bank_statement_text(
             "rows": len(merged),
             "ocr_pass_rows": [raw.get("rows", 0) for _entries, raw in usable],
             "ocr_deduplicated_rows": len(all_entries) - len(merged),
+            "transaction_count_difference": (
+                primary_raw.get("expected_transaction_count", 0) - len(merged)
+                if primary_raw.get("expected_transaction_count")
+                else 0
+            ),
         })
         return merged, merged_raw
     header_text = text[:10000].upper()
@@ -1238,13 +1251,15 @@ def parse_hdfc_ocr_bank_statement_text(
             else:
                 statement_period_end = normalized
 
-    summary_count_match = re.search(
-        r"\bdr\s*count\s*[:\-]?\s*([0-9,]+).*?\bcr\s*count\s*[:\-]?\s*([0-9,]+)",
-        text[:16000],
-        re.I | re.S,
+    summary_match = re.search(r"statement\s+summary(.*?)(?:generated\s+on|$)", text, re.I | re.S)
+    summary_numbers = (
+        re.findall(r"(?<![\d,])\d{1,3}(?:,\d{3})*(?:\.\d{2})?(?![\d,])", summary_match.group(1))
+        if summary_match
+        else []
     )
-    expected_dr_count = int(summary_count_match.group(1).replace(",", "")) if summary_count_match else 0
-    expected_cr_count = int(summary_count_match.group(2).replace(",", "")) if summary_count_match else 0
+    summary_integer_counts = [value for value in summary_numbers if "." not in value]
+    expected_dr_count = int(summary_integer_counts[0].replace(",", "")) if len(summary_integer_counts) >= 2 else 0
+    expected_cr_count = int(summary_integer_counts[1].replace(",", "")) if len(summary_integer_counts) >= 2 else 0
     expected_transaction_count = expected_dr_count + expected_cr_count
 
     blocks: list[list[str]] = []
@@ -1358,6 +1373,7 @@ def parse_hdfc_ocr_bank_statement_text(
             narration=str(row["narration"]) or f"Imported from {path.name}",
             confidence="Medium",
             needs_review="Yes",
+            source_balance=balance,
         ))
         previous_balance = balance
     if not entries:
@@ -2182,9 +2198,9 @@ def extract_text_scanned_pdf(path: Path) -> str:
     except Exception:
         return ""
     language = tesseract_languages()
-    # Different Tesseract page segmentation modes recover different rows from
-    # scanned statements.  The parser deduplicates these passes afterward.
-    passes = (11, 4, 6) if re.search(r"hdfc|bank|statement", path.stem, re.I) else (11,)
+    # These two passes complement each other while keeping ambiguous OCR rows
+    # out of the import. The parser deduplicates their shared rows afterward.
+    passes = (11, 4) if re.search(r"hdfc|bank|statement", path.stem, re.I) else (11,)
     pass_texts: list[str] = []
     workers = min(8, len(pages))
     for psm in passes:
