@@ -1354,8 +1354,10 @@ def parse_hdfc_ocr_bank_statement_text(
                     return index
             return None
 
+        inline_results = [result for result in usable if result[1].get("kind") == "hdfc_scanned_bank_statement_inline_ocr"]
+        authoritative_result = inline_results[0] if inline_results else usable[-1]
         base_candidates = sorted(
-            usable[-1][0],
+            authoritative_result[0],
             key=date_quality,
             reverse=True,
         )
@@ -1393,7 +1395,9 @@ def parse_hdfc_ocr_bank_statement_text(
             return True
 
         recovery_candidates: list[Entry] = []
-        for entries, _raw in usable[:-1]:
+        for entries, _raw in usable:
+            if entries is authoritative_result[0]:
+                continue
             for candidate in entries:
                 if candidate.amount <= 0 or not clean_recovery_candidate(candidate):
                     continue
@@ -1422,8 +1426,6 @@ def parse_hdfc_ocr_bank_statement_text(
                     continue
                 duplicate_index = is_duplicate(candidate)
                 if duplicate_index is not None:
-                    if date_quality(candidate) > date_quality(merged[duplicate_index]):
-                        merged[duplicate_index] = candidate
                     continue
                 if recovery_candidates:
                     merged.extend(recovery_candidates)
@@ -1598,14 +1600,6 @@ def parse_hdfc_ocr_bank_statement_text(
             r"[0-9OoIl]{1,4}[/-][0-9OoIl]{1,4}(?:[/-][0-9OoIl]{2,4}|[0-9OoIl]{2,4})",
             row_prefix,
         ))
-        valid_row_dates = [
-            parse_ocr_row_date(match.group(0))
-            for match in row_date_tokens
-            if parse_ocr_row_date(match.group(0))
-        ]
-        if valid_row_dates:
-            # The last date before the amount is HDFC's Value Dt column.
-            date = valid_row_dates[-1]
         raw_day = re.split(r"[/-]", raw_row_date.translate(str.maketrans({"o": "0", "O": "0", "I": "1", "l": "1"})))[0]
         if padded_day_format and len(raw_day) == 1 and not any(
             len(re.split(r"[/-]", token.group(0))[0]) >= 2
