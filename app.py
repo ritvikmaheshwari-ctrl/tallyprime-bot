@@ -1300,67 +1300,64 @@ def parse_hdfc_ocr_bank_statement_text(
         def balance_ocr_close(left: Entry, right: Entry) -> bool:
             if left.source_balance <= 0 or right.source_balance <= 0:
                 return False
-            left_digits = re.sub(r"\D", "", f"{left.source_balance:.2f}")
-            right_digits = re.sub(r"\D", "", f"{right.source_balance:.2f}")
-            return len(left_digits) >= 7 and len(right_digits) >= 7 and (
-                left_digits in right_digits or right_digits in left_digits
-            )
+            # OCR sometimes changes one balance digit. Treat only a very close
+            # balance as the same row; substring matching can merge neighbours.
+            return abs(left.source_balance - right.source_balance) <= 0.10
+
+        def reference_key(entry: Entry) -> str:
+            """Return the stable bank reference, ignoring OCR punctuation/zeros."""
+            # Search the original narration. Compacting first would join a
+            # reference to the adjacent date and produce a different key for
+            # each OCR layout.
+            references = re.findall(r"(?<!\d)\d{8,}(?!\d)", entry.narration)
+            useful = [value.lstrip("0") for value in references if value.lstrip("0")]
+            return max(useful, key=len) if useful else ""
+
+        def same_transaction_identity(left: Entry, right: Entry) -> bool:
+            if left.date != right.date:
+                return False
+            if balance_ocr_close(left, right):
+                return True
+            left_ref = reference_key(left)
+            right_ref = reference_key(right)
+            if left_ref and right_ref:
+                # Do not use substring matching: a wrapped row can append the
+                # next transaction's reference to the current narration.
+                return left_ref == right_ref
+            if abs(left.amount - right.amount) > 0.10:
+                return False
+            return SequenceMatcher(
+                None, compact(left.narration), compact(right.narration)
+            ).ratio() >= 0.88
+
+        def same_inline_transaction(left: Entry, right: Entry) -> bool:
+            if left.date != right.date:
+                return False
+            left_ref = reference_key(left)
+            right_ref = reference_key(right)
+            if left_ref and right_ref:
+                if left_ref != right_ref:
+                    return False
+                left_head = compact(left.narration)[:24]
+                right_head = compact(right.narration)[:24]
+                return SequenceMatcher(None, left_head, right_head).ratio() >= 0.55
+            return SequenceMatcher(
+                None, compact(left.narration), compact(right.narration)
+            ).ratio() >= 0.95
 
         def is_duplicate(candidate: Entry) -> int | None:
             for index, existing in enumerate(merged):
-                if existing.date != candidate.date and not (
-                    existing.source_balance > 0
-                    and candidate.source_balance > 0
-                    and abs(existing.source_balance - candidate.source_balance) <= 0.10
-                ):
-                    continue
-                amount_close = abs(existing.amount - candidate.amount) <= max(20.0, abs(candidate.amount) * 0.005)
-                balance_close = (
-                    existing.source_balance > 0
-                    and candidate.source_balance > 0
-                    and abs(existing.source_balance - candidate.source_balance) <= 0.10
-                )
-                narration_close = SequenceMatcher(
-                    None,
-                    compact(existing.narration),
-                    compact(candidate.narration),
-                ).ratio() > 0.65
-                existing_refs = [
-                    value for value in re.findall(r"[a-z0-9]{8,}", compact(existing.narration))
-                    if sum(character.isdigit() for character in value) >= 4 and any(character != "0" for character in value if character.isdigit())
-                ]
-                candidate_refs = [
-                    value for value in re.findall(r"[a-z0-9]{8,}", compact(candidate.narration))
-                    if sum(character.isdigit() for character in value) >= 4 and any(character != "0" for character in value if character.isdigit())
-                ]
-                reference_close = any(
-                    left in right or right in left or SequenceMatcher(None, left, right).ratio() > 0.75
-                    for left in existing_refs
-                    for right in candidate_refs
-                )
-                if existing.date != candidate.date and not balance_close and not (
-                    reference_close or balance_ocr_close(existing, candidate)
-                ):
-                    continue
-                if balance_close or (
-                    amount_close
-                    and (
-                        narration_close
-                        or existing.date == candidate.date
-                        or reference_close
-                        or balance_ocr_close(existing, candidate)
-                    )
-                ):
+                if same_transaction_identity(existing, candidate):
                     return index
             return None
 
-        inline_results = [result for result in usable if result[1].get("kind") == "hdfc_scanned_bank_statement_inline_ocr"]
-        authoritative_result = inline_results[0] if inline_results else usable[-1]
-        base_candidates = sorted(
-            authoritative_result[0],
-            key=date_quality,
-            reverse=True,
-        )
+        # The line-oriented OCR pass preserves the complete transaction list.
+        # Inline OCR is used below as a field-quality correction pass, not as
+        # the authoritative row list because it can miss wrapped rows.
+        authoritative_result = usable[0]
+        # The authoritative pass is already in statement order. Preserve it;
+        # re-sorting by narration quality changes the order of same-day rows.
+        base_candidates = list(authoritative_result[0])
         for candidate in base_candidates:
             if candidate.amount <= 0:
                 continue
@@ -1401,29 +1398,6 @@ def parse_hdfc_ocr_bank_statement_text(
             for candidate in entries:
                 if candidate.amount <= 0 or not clean_recovery_candidate(candidate):
                     continue
-                candidate_day = int(candidate.date[6:]) if len(candidate.date) == 8 else 0
-                date_repaired = False
-                if candidate_day <= 9 or candidate_day >= 20:
-                    for index, existing in enumerate(merged):
-                        existing_day = int(existing.date[6:]) if len(existing.date) == 8 else 0
-                        if existing.date[:6] != candidate.date[:6]:
-                            continue
-                        if candidate_day <= 9 and existing_day < 20:
-                            continue
-                        if candidate_day >= 20 and existing_day > 9:
-                            continue
-                        if abs(existing.amount - candidate.amount) > max(20.0, abs(candidate.amount) * 0.005):
-                            continue
-                        same_transaction = (
-                            SequenceMatcher(None, compact(existing.narration), compact(candidate.narration)).ratio() > 0.45
-                            or balance_ocr_close(existing, candidate)
-                        )
-                        if same_transaction:
-                            merged[index] = candidate
-                            date_repaired = True
-                            break
-                if date_repaired:
-                    continue
                 duplicate_index = is_duplicate(candidate)
                 if duplicate_index is not None:
                     continue
@@ -1434,49 +1408,74 @@ def parse_hdfc_ocr_bank_statement_text(
                     if pool_duplicate is not None:
                         continue
                 recovery_candidates.append(candidate)
+
+        # Prefer a clearer inline amount/balance/narration when it identifies
+        # the same transaction. This fixes common OCR confusions such as 50.00
+        # becoming 30.00 without creating a second voucher.
+        for entries, raw in usable:
+            if raw.get("kind") != "hdfc_scanned_bank_statement_inline_ocr":
+                continue
+            for candidate in entries:
+                if candidate.amount <= 0:
+                    continue
+                duplicate_index = is_duplicate(candidate)
+                if duplicate_index is None:
+                    continue
+                existing = merged[duplicate_index]
+                if (
+                    candidate.source_balance > 0
+                    and same_inline_transaction(existing, candidate)
+                ):
+                    # Keep the line-oriented pass authoritative for date,
+                    # debit/credit direction, and running balance. Inline OCR
+                    # is only a field-quality correction for amount/narration;
+                    # replacing the whole Entry can turn a receipt into a
+                    # payment when another OCR pass misreads the balance.
+                    existing.amount = candidate.amount
+                    if len(candidate.narration) > len(existing.narration):
+                        existing.narration = candidate.narration
+
+        # Final guard: keep one row per source transaction identity, then make
+        # sure no row from the authoritative pass was lost during recovery.
+        final_entries: list[Entry] = []
+        for candidate in merged:
+            if any(same_transaction_identity(existing, candidate) for existing in final_entries):
+                continue
+            final_entries.append(candidate)
+        for candidate in authoritative_result[0]:
+            if not any(same_transaction_identity(existing, candidate) for existing in final_entries):
+                final_entries.append(candidate)
+        merged = final_entries
+        # Apply only non-zero amounts from the clearer passes after the final
+        # identity pass. This fixes a misread amount without allowing a
+        # secondary pass that skipped a row to invent a balance delta.
+        for entries, raw in usable:
+            if raw.get("kind") != "hdfc_scanned_bank_statement_inline_ocr":
+                continue
+            for candidate in entries:
+                if candidate.amount <= 0:
+                    continue
+                for existing in merged:
+                    if (
+                        same_inline_transaction(existing, candidate)
+                        and existing.source_balance > 0
+                        and candidate.source_balance > 0
+                        and abs(existing.source_balance - candidate.source_balance) <= 0.10
+                    ):
+                        existing.amount = candidate.amount
+                        if len(candidate.narration) > len(existing.narration):
+                            existing.narration = candidate.narration
+                        break
         expected_total = int(primary_raw.get("expected_transaction_count") or 0)
-        if expected_total and len(merged) < expected_total:
-            existing_balances = [entry.source_balance for entry in merged if entry.source_balance > 0]
-
-            def recovery_score(candidate: Entry) -> tuple[int, int, str]:
-                balance_links = sum(
-                    1
-                    for balance in existing_balances
-                    if abs(abs(candidate.source_balance - balance) - candidate.amount) <= 0.10
-                ) if candidate.source_balance > 0 else 0
-                return balance_links, len(candidate.narration), candidate.date
-
-            recovery_candidates.sort(key=recovery_score, reverse=True)
-            needed = expected_total - len(merged)
-            for candidate in recovery_candidates[:needed]:
+        # Re-check at append time. The previous implementation appended the
+        # recovery pool wholesale after checking it, which allowed a row that
+        # had become a duplicate to re-enter the final list.
+        for candidate in recovery_candidates:
+            if expected_total and len(merged) >= expected_total:
+                break
+            if is_duplicate(candidate) is None:
                 merged.append(candidate)
-        else:
-            merged.extend(recovery_candidates)
         all_entries = [candidate for entries, _raw in usable for candidate in entries]
-        if primary_raw.get("padded_day_format"):
-            repaired: list[Entry] = []
-            for entry in merged:
-                day = int(entry.date[6:]) if re.fullmatch(r"\d{8}", entry.date or "") else 0
-                has_complete_date = bool(re.search(r"\b\d{2}[/-]\d{2}(?:[/-]\d{2,4}|\d{2,4})\b", entry.narration))
-                replacement = None
-                if day <= 9 and not has_complete_date:
-                    candidates = [
-                        candidate for candidate in all_entries
-                        if candidate.amount > 0
-                        and candidate.date[:6] == entry.date[:6]
-                        and len(candidate.date) == 8
-                        and int(candidate.date[6:]) >= 20
-                        and abs(candidate.amount - entry.amount) <= max(20.0, entry.amount * 0.005)
-                    ]
-                    if candidates:
-                        replacement = max(
-                            candidates,
-                            key=lambda candidate: SequenceMatcher(
-                                None, compact(entry.narration), compact(candidate.narration)
-                            ).ratio(),
-                        )
-                repaired.append(replacement or entry)
-            merged = repaired
         merged.sort(key=lambda entry: entry.date)
         merged_raw = dict(primary_raw)
         merged_raw.update({
@@ -1673,6 +1672,14 @@ def parse_hdfc_ocr_bank_statement_text(
     for index, row in enumerate(parsed_rows):
         amount_value = float(row["amount"])
         balance = float(row["balance"])
+        # A scanned statement can turn an amount such as 500.00 into 00.00
+        # while still reading both running balances correctly. Recover only
+        # zero/blank amounts from the adjacent balance change; never replace a
+        # non-zero amount with a calculated value.
+        if amount_value <= 0 and index > 0:
+            balance_delta = round(abs(balance - previous_balance), 2)
+            if balance_delta >= 0.01:
+                amount_value = balance_delta
         if index == 0:
             voucher_type = first_type
         else:
