@@ -1178,9 +1178,14 @@ def parse_hdfc_ocr_bank_statement_text(
     ocr_date_line = re.compile(r"^\s*[oO0-9]{1,2}/[oO0-9]{2,5}(?:/[oO0-9]{2,4})?\b")
     for raw_line in text.splitlines():
         line = re.sub(r"^[oO](?=\d)", "0", raw_line.strip())
-        if ocr_date_line.match(line):
+        current_text = " ".join(current)
+        if ocr_date_line.match(line) and current and re.search(r"\bfrom\b|statement of account", current_text, re.I) and not HDFC_MONEY_RE.search(current_text):
+            current = [line]
+        elif ocr_date_line.match(line) and current and HDFC_MONEY_RE.search(current_text):
             if current:
                 blocks.append(current)
+            current = [line]
+        elif ocr_date_line.match(line) and not current:
             current = [line]
         elif current:
             current.append(line)
