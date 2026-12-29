@@ -1368,12 +1368,12 @@ def parse_hdfc_ocr_bank_statement_text(
             continue
         amount_value = round(abs(float(amount_match.group(1).replace(",", ""))), 2)
         balance = round(float(balance_match.group(1).replace(",", "")), 2)
-        narration_lines = [block_text[start_match.end():amount_match.start()].strip(" |-")]
-        for continuation in block[1:]:
-            candidate = continuation.strip(" |-")
-            if candidate and not footer_or_header.search(candidate) and not re.fullmatch(r"[\d\s,./:-]+", candidate):
-                narration_lines.append(candidate)
-        narration = re.sub(r"\s+", " ", " ".join(narration_lines)).strip(" -|")[:1000]
+        # The OCR output may contain a second visual column after the amount
+        # line. Everything before the first amount belongs to this narration;
+        # text after it must never be attached to the voucher.
+        narration = re.sub(
+            r"\s+", " ", block_text[start_match.end():amount_match.start()]
+        ).strip(" -|")[:1000]
         direction_text = narration.lower()
         parsed_rows.append({
             "date": date,
